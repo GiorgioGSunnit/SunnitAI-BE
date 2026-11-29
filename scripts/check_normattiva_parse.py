@@ -11,6 +11,7 @@ prints per document
   slugged    Section names with a Capitolo/Titolo slug in front of the number
              ("disposizioni_carattere.1"): must be 0 for primary law
   new / lost article numbers found / no longer found compared with a baseline parse
+  titles     articles (by number, in both) whose rubrica differs from the baseline's
 
 NO DATABASE, NO LLM, NO EMBEDDINGS: the LLM analysis, the metadata extraction, the graph
 enrichment and the embedding calls are replaced by stubs that return nothing, and the
@@ -25,10 +26,11 @@ worktree of main:
     git worktree remove /tmp/be_main
 
 Usage (a virtualenv with PyMuPDF, pydantic, langchain-core, langchain-openai, openai):
-    venv/bin/python scripts/check_normattiva_parse.py FOLDER [--baseline-src DIR] [--json OUT]
+    venv/bin/python scripts/check_normattiva_parse.py FOLDER [--baseline-src DIR | --baseline-json FILE] [--json OUT]
 
   --src           the lex_package root to import (default: this checkout's src/be/src)
   --baseline-src  the lex_package root of the baseline checkout; without it no new/lost
+  --baseline-json the --json output of an earlier run, as the baseline (no second parse)
   --json          also write the per-document results (article numbers included) as JSON
 """
 from __future__ import annotations
@@ -163,6 +165,7 @@ def check_pdf(pdf: Path) -> dict:
         "pages": page_count,
         "articles": len(articoli),
         "numbers": numbers,
+        "titles": {article_number(a.get("identificativo")): (a.get("titolo") or "").strip() for a in articoli},
         "footer_articles": footer_articles,
         "sections": len(sections),
         "footer_sections": [s["name"] for s in sections if FOOTER_ANYWHERE.search(s.get("plain_text") or "")],
@@ -198,17 +201,21 @@ def print_table(results: list[dict], base: dict[str, dict] | None) -> None:
         before = count(b[key]) if not isinstance(b[key], int) else b[key]
         return f"{before}->{now}"
 
-    head = f"{'document':42} {'pages':>5} {'articles':>9} {'footer':>7} {'slugged':>8} {'new':>4} {'lost':>4}  new article numbers"
+    head = (f"{'document':42} {'pages':>5} {'articles':>9} {'footer':>7} {'slugged':>8} {'new':>4} {'lost':>4} "
+            f"{'titles':>6}  new article numbers")
     print(head)
     print("-" * len(head))
     totals = {"articles": 0, "footer": 0, "slugged": 0, "new": 0, "lost": 0, "base_articles": 0,
-              "base_footer": 0, "base_slugged": 0, "footer_sections": 0, "base_footer_sections": 0}
+              "base_footer": 0, "base_slugged": 0, "footer_sections": 0, "base_footer_sections": 0, "titles": 0}
     for r in results:
         b = (base or {}).get(r["pdf"]) if base is not None else None
         new = sorted(set(r["numbers"]) - set(b["numbers"]), key=_order) if b else []
         lost = sorted(set(b["numbers"]) - set(r["numbers"]), key=_order) if b else []
+        titles = (sum(1 for n, title in r.get("titles", {}).items()
+                      if n in b.get("titles", {}) and b["titles"][n] != title) if b else 0)
         print(f"{r['pdf'][:42]:42} {r['pages']:5d} {pair('articles', r, b):>9} {pair('footer_articles', r, b):>7} "
-              f"{pair('slugged', r, b):>8} {len(new) if b else '-':>4} {len(lost) if b else '-':>4}  "
+              f"{pair('slugged', r, b):>8} {len(new) if b else '-':>4} {len(lost) if b else '-':>4} "
+              f"{titles if b else '-':>6}  "
               f"{', '.join(new)}{'  LOST: ' + ', '.join(lost) if lost else ''}")
         totals["articles"] += r["articles"]
         totals["footer"] += len(r["footer_articles"])
@@ -216,6 +223,7 @@ def print_table(results: list[dict], base: dict[str, dict] | None) -> None:
         totals["footer_sections"] += len(r["footer_sections"])
         totals["new"] += len(new)
         totals["lost"] += len(lost)
+        totals["titles"] += titles
         if b:
             totals["base_articles"] += b["articles"]
             totals["base_footer"] += len(b["footer_articles"])
@@ -226,7 +234,8 @@ def print_table(results: list[dict], base: dict[str, dict] | None) -> None:
         print(f"{'TOTAL (' + str(len(results)) + ' documents)':42} {'':5} "
               f"{str(totals['base_articles']) + '->' + str(totals['articles']):>9} "
               f"{str(totals['base_footer']) + '->' + str(totals['footer']):>7} "
-              f"{str(totals['base_slugged']) + '->' + str(totals['slugged']):>8} {totals['new']:>4} {totals['lost']:>4}")
+              f"{str(totals['base_slugged']) + '->' + str(totals['slugged']):>8} {totals['new']:>4} {totals['lost']:>4} "
+              f"{totals['titles']:>6}")
         print(f"Sections with footer text anywhere: {totals['base_footer_sections']} -> {totals['footer_sections']}")
     else:
         print(f"{'TOTAL (' + str(len(results)) + ' documents)':42} {'':5} {totals['articles']:>9} "
@@ -244,11 +253,14 @@ def main() -> int:
     ap.add_argument("folder", type=Path)
     ap.add_argument("--src", type=Path, default=_ROOT / "src" / "be" / "src")
     ap.add_argument("--baseline-src", type=Path)
+    ap.add_argument("--baseline-json", type=Path)
     ap.add_argument("--json", type=Path)
     ap.add_argument("--quiet", action="store_true", help="no table (the baseline's own process)")
     args = ap.parse_args()
 
     base = baseline(args.folder, args.baseline_src) if args.baseline_src else None
+    if args.baseline_json:
+        base = {r["pdf"]: r for r in json.loads(args.baseline_json.read_text(encoding="utf-8"))}
     results = run_checks(args.folder, args.src)
     if args.json:
         args.json.write_text(json.dumps(results, ensure_ascii=False, indent=1), encoding="utf-8")

@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     import fitz  # pragma: no cover
 
 logger = logging.getLogger(__name__)
-from lex_package.utils.pdf_extract import extract_page_text
+from lex_package.utils.pdf_extract import extract_page_text, is_normattiva_print
 from lex_package.parsing_utils.article_suffix import ORDINAL, SUFFIX, canonical_suffix
 
 # Ho riscritto il parser incapsulando gli stati in oggetti dedicati per eliminare
@@ -65,6 +65,17 @@ def article_heading_match(line: str | None) -> re.Match | None:
 # Approvazione del codice" perdeva "Approvazione").
 INLINE_TITLE_PATTERN = re.compile(
     r"^(?:ART\.|Articolo)\s*\d+(?:[-\s]*(?:" + _ESTENSIONI + r")\b)?\.?\s*(.+)$",
+    re.IGNORECASE,
+)
+# Lo stesso, con il numero e l'estensione interi: su "Art. 18" il pattern sopra
+# torna indietro e prende "8" come rubrica (su "Art. 8-bis" prende "-bis"), così
+# la rubrica vera, sulla riga dopo, finiva nel testo. Sulle 21 stampe Normattiva
+# del 26 Nov 2026: 869 rubriche fatte di una cifra del numero e 144 fatte
+# dell'estensione, su 1484 intestazioni. Si usa solo su una stampa Normattiva
+# (pdf_extract.is_normattiva_print): sentenze, dottrina e CCNL restano come sono.
+INLINE_TITLE_WHOLE_NUMBER_PATTERN = re.compile(
+    r"^(?:ART\.|Articolo)\s*\d+(?!\d)(?:[-\s]*(?:" + _ESTENSIONI + r")\b)?\.?\s*"
+    r"(?![-\s]*(?:" + _ESTENSIONI + r")\b)(.+)$",
     re.IGNORECASE,
 )
 # Testi consolidati in cui il decreto approva un codice allegato (es. D.Lgs.
@@ -357,6 +368,8 @@ class ArticleCollector:
 
 
 class RegulationParser:
+    _inline_title = INLINE_TITLE_PATTERN      # parse_from_lines sets it per document
+
     def __init__(
         self,
         *,
@@ -382,6 +395,7 @@ class RegulationParser:
                 extract_page_text(doc[page_index]).split("\n")
                 for page_index in range(doc.page_count)
             ]
+            normattiva_print = is_normattiva_print(doc)
         finally:
             doc.close()
 
@@ -390,6 +404,7 @@ class RegulationParser:
             document_name=Path(pdf_path).name,
             document_code=document_code,
             repeated_lines=repeated_lines,
+            normattiva_print=normattiva_print,
         )
 
     def parse_from_lines(
@@ -399,7 +414,13 @@ class RegulationParser:
         document_name: str,
         document_code: str = "",
         repeated_lines: Sequence[str] | None = None,
+        normattiva_print: bool = False,
     ) -> list[dict]:
+        """*normattiva_print*: the rubrica inline only with the article's number and
+        estensione whole (INLINE_TITLE_WHOLE_NUMBER_PATTERN)."""
+        self._inline_title = (
+            INLINE_TITLE_WHOLE_NUMBER_PATTERN if normattiva_print else INLINE_TITLE_PATTERN
+        )
         repeated_lookup = set(repeated_lines or [])
         collector = ArticleCollector(
             document_name=document_name,
@@ -503,7 +524,7 @@ class RegulationParser:
                 )
 
                 if sequence.is_valid:
-                    inline_title_match = INLINE_TITLE_PATTERN.search(header)
+                    inline_title_match = self._inline_title.search(header)
                     title_line = (
                         inline_title_match.group(1).strip()
                         if inline_title_match

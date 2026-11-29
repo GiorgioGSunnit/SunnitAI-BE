@@ -195,19 +195,18 @@ def _infer_legal_source(document_name: str) -> tuple[str, str]:
     return "Fonte non classificata", "Fonte non determinata automaticamente."
 
 
-def _document_type(document_name: str) -> str:
-    """The Document's type from the prefix of its name (a leading BOM skipped, as
-    batch_ingest does): "special" for [SPECIAL] (dottrina), "interpretation" for
-    [PENALE] / [CIVILE], "ccnl" for [CCNL] (batch_ingest's own fast path writes the
-    same), otherwise "primary" -- primary law, whatever else the name says."""
-    name = (document_name or "").strip().lstrip("\ufeff").strip().upper()
-    if name.startswith("[SPECIAL]"):
-        return "special"
-    if name.startswith("[PENALE]") or name.startswith("[CIVILE]"):
-        return "interpretation"
-    if name.startswith("[CCNL]"):
-        return "ccnl"
-    return "primary"
+def _is_normattiva_print(pdf_path: str | None) -> bool:
+    """True when the PDF at *pdf_path* is a Normattiva print (pdf_extract); False
+    without a path or when it cannot be read."""
+    if not pdf_path:
+        return False
+    try:
+        from lex_package.utils.pdf_extract import is_normattiva_print
+
+        return is_normattiva_print(str(pdf_path))
+    except Exception as exc:
+        logger.warning("Normattiva print check skipped: %s", exc)
+        return False
 
 
 def _vector_from_flat_record(r: dict) -> list[float]:
@@ -301,19 +300,36 @@ def build_neo4j_graph_payload(
         except Exception as _meta_exc:
             logger.warning("Metadata extraction skipped: %s", _meta_exc)
 
-    # Resolve display name: a .name sidecar's name wins; otherwise prefer the
-    # LLM-extracted title, fall back to document_name. The extracted title is
-    # always kept as extracted_title.
-    extracted_title = (extracted_metadata.document_name if extracted_metadata else None) or None
-    official_document_name = (
-        extracted_title
-        if extracted_title and not document_name_from_sidecar
-        else document_name
+    # Resolve display name: a .name sidecar's name wins (batch_ingest says so only
+    # for an untagged name, never for [SPECIAL] / [PENALE] / [CIVILE] / [CCNL]) and
+    # the extracted title is then kept as extracted_title; otherwise prefer the
+    # LLM-extracted title, fall back to document_name.
+    if document_name_from_sidecar:
+        official_document_name = document_name
+    else:
+        official_document_name = (
+            extracted_metadata.document_name
+            if extracted_metadata and extracted_metadata.document_name
+            else document_name
+        )
+    sidecar_properties = (
+        {"extracted_title": (extracted_metadata.document_name if extracted_metadata else None) or None}
+        if document_name_from_sidecar else {}
     )
 
     doc_date = _extract_first_date(document_name)
     source_name, source_desc = _infer_legal_source(document_name)
-    document_type = _document_type(document_name)
+    is_special = document_name.strip().upper().startswith("[SPECIAL]")
+
+    normalized_doc_name = document_name.strip().lstrip("﻿").strip()
+    if is_special:
+        document_type = "special"
+    elif normalized_doc_name.upper().startswith("[PENALE]") or normalized_doc_name.upper().startswith("[CIVILE]"):
+        document_type = "interpretation"
+    else:
+        document_type = "primary"
+    # Primary law printed from Normattiva: its articles never get a slug (below).
+    normattiva_print = document_type == "primary" and _is_normattiva_print(pdf_path)
 
     add_node(
         doc_node_id,
@@ -321,7 +337,7 @@ def build_neo4j_graph_payload(
         {
             "id": doc_node_id,
             "name": official_document_name,
-            "extracted_title": extracted_title,
+            **sidecar_properties,
             "file_name": file_name or document_name,
             "description": "",
             "date_enacted": extracted_metadata.issue_date or doc_date if extracted_metadata else doc_date,
@@ -430,10 +446,10 @@ def build_neo4j_graph_payload(
         # the article's, and a title in front ("giurisdizione_dei_giudici.1",
         # c.p.c. arts. 1-20) hides it from lookup by number. _is_legal_code
         # alone missed names like "xxx_Codice Civile" ("_" is a word character).
-        # Never for primary law (anything not dottrina / interpretation / CCNL),
-        # whatever its name says: "Depenalizzazione e Sanzioni Amministrative
-        # 2026" (L. 689/1981) has no legal-code word.
-        if (document_type != "primary" and art and art.isdigit() and int(art) <= 20
+        # Never for primary law printed from Normattiva, whatever its name says:
+        # "Depenalizzazione e Sanzioni Amministrative 2026" (L. 689/1981) has no
+        # legal-code word. Any other document (an untagged circular too) as before.
+        if (not normattiva_print and art and art.isdigit() and int(art) <= 20
                 and not _is_legal_code and not _is_article_heading):
             # Build prefix from most specific available hierarchy level
             prefix = ""

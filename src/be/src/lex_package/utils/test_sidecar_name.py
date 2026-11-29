@@ -1,5 +1,6 @@
-"""The .name sidecar's name is the Document's name (batch_ingest.py): the title the
-metadata step extracts from the PDF is stored as extracted_title, never as name.
+"""The .name sidecar's name is the Document's name of an untagged document (batch_ingest.py):
+the title the metadata step extracts from the PDF is stored as extracted_title, never as
+name. A tagged sidecar ([SPECIAL] / [PENALE] / [CIVILE] / [CCNL]) is read as before.
 
 batch_ingest.ingest_one runs end to end with every model, database and embedding call
 replaced by a stub; the payload it would write is what is checked."""
@@ -47,9 +48,21 @@ def test_the_sidecar_name_is_bom_and_whitespace_stripped(batch_ingest, tmp_path)
     pdf.with_suffix(".name").write_text(f"﻿  {SIDECAR}\n", encoding="utf-8")
     assert batch_ingest.sidecar_name(pdf) == SIDECAR
     assert batch_ingest.doc_name_from_pdf(pdf) == SIDECAR
-    pdf.with_suffix(".name").write_text("﻿\n", encoding="utf-8")
-    assert batch_ingest.sidecar_name(pdf) is None               # empty: the file stem
-    assert batch_ingest.doc_name_from_pdf(pdf) == "l_ 689-1981"
+    pdf.with_suffix(".name").write_text("\n", encoding="utf-8")
+    assert batch_ingest.sidecar_name(pdf) is None               # empty: as before, the content
+    assert batch_ingest.doc_name_from_pdf(pdf) == ""
+
+
+@pytest.mark.parametrize("content", ["﻿[CCNL] Commercio — Rinnovo del 22/03/2024\n",
+                                     "﻿[SPECIAL] Manuale di diritto penale 2024\n",
+                                     "[PENALE] Cass. pen. Sez. IV n. 1234/2025\n", "﻿[CIVILE] Cass. civ. n. 5678/2025"])
+def test_a_tagged_sidecar_is_read_as_before_bom_included(batch_ingest, tmp_path, content):
+    # The [SPECIAL] / [CCNL] fast paths and parse() route on this name, and the
+    # dedup looks the Document up by it: byte for byte main's value.
+    pdf = tmp_path / "doc.pdf"
+    pdf.with_suffix(".name").write_text(content, encoding="utf-8")
+    assert batch_ingest.sidecar_name(pdf) is None
+    assert batch_ingest.doc_name_from_pdf(pdf) == content.strip()
 
 
 def test_a_sidecar_and_a_different_extracted_title_give_the_sidecar_name(batch_ingest, extracted_title,
@@ -85,4 +98,4 @@ def test_without_a_sidecar_the_extracted_title_is_still_the_name(extracted_title
     payload = build_neo4j_graph_payload([dict(RECORD)], document_name="l_ 689-1981", document_hash="h",
                                         file_name="l_ 689-1981.pdf", pdf_path=str(tmp_path / "x.pdf"))
     assert _document(payload)["name"] == EXTRACTED
-    assert _document(payload)["extracted_title"] == EXTRACTED
+    assert "extracted_title" not in _document(payload)          # the Document's properties as before

@@ -4,6 +4,7 @@ All parsers should use extract_page_text() instead of calling fitz directly
 for text/table extraction, to ensure consistent handling across document types.
 """
 import re
+from typing import Iterable
 
 import fitz
 
@@ -17,18 +18,47 @@ _WORD = re.compile(r"\w{3,}")
 #     7/46                                  page / pages          (bottom)
 # The footer block's page number changes on every page, so the repeated-line
 # check never removed it: the URL and "7/46" ended up inside the articles. Each
-# form must be the whole line; the date and the page counter are dropped only on
-# a page that has the title or the URL, and the counter only as this page's own
-# number over the document's page count.
+# form must be the whole line, and only on a page that has both the title and the
+# URL (is_normattiva_page): a ruling, a book or a contract quoting one of them is
+# not a Normattiva print and is read as before. The counter only as this page's
+# own number over the document's page count.
 NORMATTIVA_TITLE = "Normattiva - Export"
 NORMATTIVA_URL = re.compile(r"^https?://(?:www\.)?normattiva\.it/esporta/\S*$")
 NORMATTIVA_PRINT_DATE = re.compile(r"^\d{2}/\d{2}/\d{2}, \d{2}:\d{2}$")
 
 
 def is_normattiva_line(line: str) -> bool:
-    """True for Normattiva's page title or esporta URL: the page is a Normattiva print."""
+    """True for Normattiva's page title or esporta URL."""
     line = " ".join(line.split())
     return line == NORMATTIVA_TITLE or bool(NORMATTIVA_URL.match(line))
+
+
+def is_normattiva_page(lines: Iterable[str]) -> bool:
+    """True when *lines* hold both Normattiva's page title and its esporta URL, as
+    every page of a Normattiva print does; one of them alone is not enough."""
+    title = url = False
+    for line in lines:
+        line = " ".join(line.split())
+        title = title or line == NORMATTIVA_TITLE
+        url = url or bool(NORMATTIVA_URL.match(line))
+        if title and url:
+            return True
+    return False
+
+
+def is_normattiva_print(source: "str | fitz.Document") -> bool:
+    """True when the PDF (a path or an open document) is a Normattiva print: its
+    first page is a Normattiva page."""
+    doc = fitz.open(source) if isinstance(source, str) else source
+    try:
+        if not doc.page_count:
+            return False
+        return is_normattiva_page(
+            line for block in doc[0].get_text("blocks") for line in block[4].split("\n")
+        )
+    finally:
+        if doc is not source:
+            doc.close()
 
 
 def _normattiva_running_line(line: str, page: fitz.Page) -> bool:
@@ -44,8 +74,8 @@ def _normattiva_running_line(line: str, page: fitz.Page) -> bool:
 def drop_running_lines(texts: list[str], page: fitz.Page) -> list[str]:
     """*texts* (one entry per block, lines separated by newlines) without the
     lines of Normattiva's running header and footer, and without the entries
-    left empty. Unchanged when the page is not a Normattiva print."""
-    if not any(is_normattiva_line(line) for text in texts for line in text.split("\n")):
+    left empty. Unchanged when the page is not a Normattiva page."""
+    if not is_normattiva_page(line for text in texts for line in text.split("\n")):
         return texts
     kept = []
     for text in texts:
@@ -274,8 +304,8 @@ def extract_page_blocks(
             return "".join(s.get("text", "") for s in line.get("spans", []))
 
         # Normattiva's running header and footer, as in extract_page_text.
-        normattiva = any(
-            is_normattiva_line(line_text(line))
+        normattiva = is_normattiva_page(
+            line_text(line)
             for block in page_dict.get("blocks", []) if block.get("type") == 0
             for line in block.get("lines", [])
         )

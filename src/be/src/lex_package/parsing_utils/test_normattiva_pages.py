@@ -95,3 +95,22 @@ def test_elsewhere_an_art_heading_opening_every_page_is_still_a_running_head(tmp
     with fitz.open(str(tmp_path / "heads.pdf")) as doc:
         repeated = set(identify_repeated_headers_footers(doc, 5))
     assert {f"Art. {n}" for n in range(17, 23)} <= repeated
+
+
+def test_one_normattiva_line_alone_does_not_make_a_normattiva_page(tmp_path):
+    # A ruling or a book quoting the esporta link, or the title, is read as before:
+    # the drop needs both on the page, as every page of a print has them.
+    from lex_package.utils.pdf_extract import is_normattiva_page, is_normattiva_print
+    for quoted in (URL, "Normattiva - Export"):
+        doc = fitz.open()
+        page = doc.new_page(width=842, height=1191)
+        for i, line in enumerate(("26/11/26, 17:00", quoted, "Art. 18", "testo", "1/1")):
+            page.insert_text((24, 60 + 20 * i), line, fontsize=8)
+        path = str(tmp_path / "quoted.pdf")
+        doc.save(path)
+        with fitz.open(path) as doc:
+            assert extract_page_text(doc[0]).split("\n") == ["26/11/26, 17:00", quoted, "Art. 18", "testo", "1/1"]
+            assert "\n".join(b["text"] for b in extract_page_blocks(doc[0])).count("1/1") == 1
+            assert not is_normattiva_print(doc)
+    assert is_normattiva_page(["Normattiva - Export", URL])
+    assert is_normattiva_print(_normattiva_pdf(tmp_path / "print.pdf", [["Art. 1", "(Oggetto)", "Testo."]]))

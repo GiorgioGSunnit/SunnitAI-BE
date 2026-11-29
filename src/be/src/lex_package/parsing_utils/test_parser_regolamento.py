@@ -109,9 +109,25 @@ def _record(articolo, titolo="", testo="testo dell'articolo abbastanza lungo"):
     return {"Tipo": "Articolo", "Articolo": articolo, "Titolo Articolo": titolo, "Contenuto Articolo": testo}
 
 
-def _section_names(records, document_name):
-    payload = build_neo4j_graph_payload(records, document_name=document_name, document_hash="h")
+def _section_names(records, document_name, pdf_path=None):
+    payload = build_neo4j_graph_payload(records, document_name=document_name, document_hash="h",
+                                        pdf_path=pdf_path)
     return [n["properties"]["name"] for n in payload["nodes"] if "DOCUMENT_SECTION" in n["labels"]]
+
+
+def _pdf(path, *lines):
+    """A one-page PDF holding *lines*, one per text block."""
+    import fitz
+    doc = fitz.open()
+    page = doc.new_page()
+    for i, line in enumerate(lines):
+        page.insert_text((40, 60 + 40 * i), line, fontsize=9)
+    doc.save(str(path))
+    doc.close()
+    return str(path)
+
+
+NORMATTIVA_URL = "https://www.normattiva.it/esporta/attoCompleto?atto.dataPubblicazioneGazzetta=1981-11-30"
 
 
 def test_an_article_heading_never_gets_a_title_in_front_of_its_number():
@@ -126,13 +142,57 @@ def test_a_low_chapter_number_of_a_dottrina_document_still_gets_its_prefix():
         assert names == ["disposizioni_carattere.1"], name
 
 
-def test_primary_law_never_gets_a_prefix_whatever_its_name_says():
-    # No legal-code word in the name (L. 689/1981's sidecar name): still primary law.
-    # An untagged circular is primary too, so it lost the prefix it used to get.
-    for name in ("Depenalizzazione e Sanzioni Amministrative 2026", "Riti Civili Semplificati 2026",
-                 "Circolare interna 2024"):
-        names = _section_names([_record("1", "Disposizioni di carattere generale")], name)
+def test_a_low_chapter_number_of_a_non_legal_document_still_gets_its_prefix(tmp_path):
+    # An untagged circular, with or without a PDF that is not a Normattiva print: as on main.
+    pdf = _pdf(tmp_path / "circolare.pdf", "Circolare interna 2024", NORMATTIVA_URL)
+    for pdf_path in (None, pdf):
+        names = _section_names([_record("1", "Disposizioni di carattere generale")], "Circolare interna 2024",
+                               pdf_path)
+        assert names == ["disposizioni_carattere.1"], pdf_path
+
+
+def test_primary_law_printed_from_normattiva_never_gets_a_prefix_whatever_its_name_says(tmp_path):
+    # No legal-code word in the name (L. 689/1981's sidecar name): a Normattiva print is primary law.
+    pdf = _pdf(tmp_path / "l_ 689-1981.pdf", "26/11/26, 17:00", "Normattiva - Export", NORMATTIVA_URL, "1/46")
+    for name in ("Depenalizzazione e Sanzioni Amministrative 2026", "Riti Civili Semplificati 2026"):
+        names = _section_names([_record("1", "Disposizioni di carattere generale")], name, pdf)
         assert names == ["1"], name
+        # the same name without the print: as before
+        assert _section_names([_record("1", "Disposizioni di carattere generale")], name) == [
+            "disposizioni_carattere.1"], name
+
+
+# --- the rubrica inline: the number and the estensione whole (Normattiva prints) ------
+
+NUMBERED = (["Art. 17", "(Obbligo del rapporto)", "testo 17", "Art. 18", "(Ordinanza-ingiunzione)", "testo 18",
+             "Art. 18-bis", "(Pagamento in misura ridotta)", "testo 18-bis", "Art. 19 (Sequestro)", "testo 19"],)
+
+
+def _titles(normattiva_print):
+    articles = RegulationParser().parse_from_lines([list(p) for p in NUMBERED], document_name="test.pdf",
+                                                   normattiva_print=normattiva_print)
+    return {a["identificativo"]: (a["titolo"], a["contenuto"]) for a in articles}
+
+
+def test_on_a_normattiva_print_the_rubrica_is_never_a_piece_of_the_number():
+    titles = _titles(True)
+    assert list(titles) == ["Art. 17", "Art. 18", "Art. 18-bis", "Art. 19"]
+    for ident, rubrica in (("Art. 17", "(Obbligo del rapporto)"), ("Art. 18", "(Ordinanza-ingiunzione)"),
+                           ("Art. 18-bis", "(Pagamento in misura ridotta)"), ("Art. 19", "(Sequestro)")):
+        title, text = titles[ident]
+        assert rubrica in title, ident
+        assert rubrica not in text, ident
+        assert f"testo {ident[5:]}" in text, ident
+
+
+def test_elsewhere_the_rubrica_inline_is_read_as_before():
+    # Rulings, dottrina and CCNL reach this parser too: nothing changes for them.
+    titles = _titles(False)
+    assert list(titles) == ["Art. 17", "Art. 18", "Art. 18-bis", "Art. 19"]
+    assert "(Ordinanza-ingiunzione)" in titles["Art. 18"][1]            # the "8" of the number took its place
+    assert "(Pagamento in misura ridotta)" in titles["Art. 18-bis"][1]  # "-bis" took its place
+    assert "(Obbligo del rapporto)" in titles["Art. 17"][1]
+    assert "(Sequestro)" in titles["Art. 19"][0]
 
 
 def test_sequence_prefixes_and_canonical_suffixes_survive_flatten():

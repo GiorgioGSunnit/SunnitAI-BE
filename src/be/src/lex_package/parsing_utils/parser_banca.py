@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 import os
 
-from lex_package.utils.pdf_extract import is_normattiva_line
+from lex_package.utils.pdf_extract import is_normattiva_page
 
 
 
@@ -86,7 +86,7 @@ def identify_repeated_headers_footers(doc, min_repeats=3):
     for i, page in enumerate(doc):
         height = page.rect.height
         blocks = sorted((b for b in page.get_text("blocks") if len(b[4].strip()) >= 5), key=lambda b: b[1])
-        normattiva = any(is_normattiva_line(line) for b in blocks for line in b[4].split("\n"))
+        normattiva = is_normattiva_page(line for b in blocks for line in b[4].split("\n"))
         # Only the first and last two blocks of a page can be running headers or
         # footers; annotations repeated near them ("Note:", "In vigore dal ...",
         # note tails) are body text and stay.

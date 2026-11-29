@@ -17,8 +17,9 @@ Settings (environment or /opt/sunnitai-be/.env):
 Document name is derived from filename stem, with common normalizations.
 Override by placing a .name file alongside the PDF:
     "Codice Penale - 2026.pdf" + "Codice Penale - 2026.name" containing "Codice Penale 2026"
-The sidecar's name is the Document's name: the title the metadata step extracts
-from the PDF is stored as extracted_title, never as name.
+For an untagged document (primary law) the sidecar's name is the Document's name:
+the title the metadata step extracts from the PDF is stored as extracted_title,
+never as name. A [SPECIAL] / [PENALE] / [CIVILE] / [CCNL] sidecar is read as before.
 """
 import asyncio
 import hashlib
@@ -57,14 +58,27 @@ logging.basicConfig(
 logger = logging.getLogger("batch_ingest")
 
 
+TAGS = ("[SPECIAL]", "[PENALE]", "[CIVILE]", "[CCNL]")
+
+
+def is_tagged(name: str) -> bool:
+    """True for a [SPECIAL] / [PENALE] / [CIVILE] / [CCNL] name (a leading BOM skipped,
+    as the fast-path checks below skip it)."""
+    return name.strip().lstrip('\ufeff').strip().upper().startswith(TAGS)
+
+
 def sidecar_name(pdf_path: Path) -> str | None:
-    """The content of the .name sidecar next to the PDF, without a leading BOM
-    (stripped as the [SPECIAL]/[CCNL] prefix checks strip it) and surrounding
-    whitespace; None when there is no sidecar or it is empty."""
+    """The name a .name sidecar gives an untagged document (primary law): its
+    content without a leading BOM and surrounding whitespace. None when there is
+    no sidecar, it is empty, or it is tagged -- a tagged sidecar is read exactly as
+    before (doc_name_from_pdf), BOM included, since the routing reads it so."""
     name_file = pdf_path.with_suffix(".name")
     if not name_file.exists():
         return None
-    return name_file.read_text(encoding="utf-8").strip().lstrip('\ufeff').strip() or None
+    name = name_file.read_text(encoding="utf-8").strip().lstrip('\ufeff').strip()
+    if not name or is_tagged(name):
+        return None
+    return name
 
 
 def doc_name_from_pdf(pdf_path: Path) -> str:
@@ -72,6 +86,9 @@ def doc_name_from_pdf(pdf_path: Path) -> str:
     name = sidecar_name(pdf_path)
     if name:
         return name
+    name_file = pdf_path.with_suffix(".name")
+    if name_file.exists():
+        return name_file.read_text().strip()
     stem = pdf_path.stem
     import re
     # Only strip trailing year when it's the ONLY suffix after the document name
