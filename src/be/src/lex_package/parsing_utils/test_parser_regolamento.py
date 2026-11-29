@@ -2,9 +2,19 @@
 Latin suffixes, and for the Section names flatten gives them (21 Oct: c.p.p.
 2026 lost arts. 35-408 to a footnote, c.c. 2026 its arts. 1-31 to the preleggi,
 c.p.c. 1-20 got a title in front of the number, "21-nonies" was dropped)."""
+import pytest
+
 from lex_package.parsing_utils.article_suffix import canonical_suffix, normalize_number, number_variants
 from lex_package.parsing_utils.parser_regolamento import RegulationParser, article_heading_match
+from lex_package.utils import graph_enrichment
 from lex_package.utils.flatten import build_neo4j_graph_payload
+
+
+@pytest.fixture(autouse=True)
+def _no_enrichment_llm(monkeypatch):
+    # build_neo4j_graph_payload always asks the graph-enrichment LLM: with no
+    # LLM_BASE_URL set that was a real call to api.openai.com (401, key "EMPTY").
+    monkeypatch.setattr(graph_enrichment, "enrich_neo4j_graph_payload", lambda payload, **_kw: payload)
 
 
 def _parse(*pages):
@@ -110,9 +120,19 @@ def test_an_article_heading_never_gets_a_title_in_front_of_its_number():
     assert names == ["1"]
 
 
-def test_a_low_chapter_number_of_a_non_legal_document_still_gets_its_prefix():
-    names = _section_names([_record("1", "Disposizioni di carattere generale")], "Circolare interna 2024")
-    assert names == ["disposizioni_carattere.1"]
+def test_a_low_chapter_number_of_a_dottrina_document_still_gets_its_prefix():
+    for name in ("[PENALE] Manuale di diritto penale 2024", "[SPECIAL] Commentario 2024", "﻿[CCNL] Commercio"):
+        names = _section_names([_record("1", "Disposizioni di carattere generale")], name)
+        assert names == ["disposizioni_carattere.1"], name
+
+
+def test_primary_law_never_gets_a_prefix_whatever_its_name_says():
+    # No legal-code word in the name (L. 689/1981's sidecar name): still primary law.
+    # An untagged circular is primary too, so it lost the prefix it used to get.
+    for name in ("Depenalizzazione e Sanzioni Amministrative 2026", "Riti Civili Semplificati 2026",
+                 "Circolare interna 2024"):
+        names = _section_names([_record("1", "Disposizioni di carattere generale")], name)
+        assert names == ["1"], name
 
 
 def test_sequence_prefixes_and_canonical_suffixes_survive_flatten():

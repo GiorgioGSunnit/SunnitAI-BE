@@ -9,6 +9,52 @@ import fitz
 
 _WORD = re.compile(r"\w{3,}")
 
+# Normattiva's "Esporta" pages, printed from the browser, carry the same running
+# header and footer on every page (622 of 622 pages of the 21 PDFs of 26 Nov 2026):
+#     26/11/26, 17:00                       print date and time   (top)
+#     Normattiva - Export                   page title            (top)
+#     https://www.normattiva.it/esporta/attoCompleto?atto.dataPubblicazioneGazzetta=...
+#     7/46                                  page / pages          (bottom)
+# The footer block's page number changes on every page, so the repeated-line
+# check never removed it: the URL and "7/46" ended up inside the articles. Each
+# form must be the whole line; the date and the page counter are dropped only on
+# a page that has the title or the URL, and the counter only as this page's own
+# number over the document's page count.
+NORMATTIVA_TITLE = "Normattiva - Export"
+NORMATTIVA_URL = re.compile(r"^https?://(?:www\.)?normattiva\.it/esporta/\S*$")
+NORMATTIVA_PRINT_DATE = re.compile(r"^\d{2}/\d{2}/\d{2}, \d{2}:\d{2}$")
+
+
+def is_normattiva_line(line: str) -> bool:
+    """True for Normattiva's page title or esporta URL: the page is a Normattiva print."""
+    line = " ".join(line.split())
+    return line == NORMATTIVA_TITLE or bool(NORMATTIVA_URL.match(line))
+
+
+def _normattiva_running_line(line: str, page: fitz.Page) -> bool:
+    """True for a line of Normattiva's running header or footer on *page*."""
+    line = " ".join(line.split())
+    return (
+        is_normattiva_line(line)
+        or bool(NORMATTIVA_PRINT_DATE.match(line))
+        or line == f"{page.number + 1}/{page.parent.page_count}"
+    )
+
+
+def drop_running_lines(texts: list[str], page: fitz.Page) -> list[str]:
+    """*texts* (one entry per block, lines separated by newlines) without the
+    lines of Normattiva's running header and footer, and without the entries
+    left empty. Unchanged when the page is not a Normattiva print."""
+    if not any(is_normattiva_line(line) for text in texts for line in text.split("\n")):
+        return texts
+    kept = []
+    for text in texts:
+        lines = [line for line in text.split("\n") if not _normattiva_running_line(line, page)]
+        text = "\n".join(lines).strip()
+        if text:
+            kept.append(text)
+    return kept
+
 
 def _flatten_table(table_data: list) -> str:
     """Convert a list-of-lists table to readable plain text."""
@@ -119,6 +165,9 @@ def extract_page_text(
         for b in blocks:
             if len(b) > 4 and b[4].strip():
                 parts.append(b[4].strip())
+    # Before the lines are joined: an article heading after a page break must
+    # follow the previous article's text, not a footer.
+    parts = drop_running_lines(parts, page)
 
     # Table extraction runs regardless — even OCR'd PDFs may have
     # digitally encoded tables if the scan was processed with table detection.
@@ -208,23 +257,35 @@ def extract_page_blocks(
     result = []
 
     if ocr_text:
-        if ocr_text.strip():
+        text = "\n".join(drop_running_lines([ocr_text.strip()], page))
+        if text:
             page_rect = page.rect
             result.append({
                 "type": "text",
-                "text": ocr_text.strip(),
+                "text": text,
                 "bbox": (page_rect.x0, page_rect.y0, page_rect.x1, page_rect.y1),
             })
     else:
         body_size = _median_body_size(page)
         kwargs = {"clip": clip} if clip else {}
         page_dict = page.get_text("dict", **kwargs)
+
+        def line_text(line: dict) -> str:
+            return "".join(s.get("text", "") for s in line.get("spans", []))
+
+        # Normattiva's running header and footer, as in extract_page_text.
+        normattiva = any(
+            is_normattiva_line(line_text(line))
+            for block in page_dict.get("blocks", []) if block.get("type") == 0
+            for line in block.get("lines", [])
+        )
         for block in page_dict.get("blocks", []):
             if block.get("type") != 0:
                 continue
             all_spans = [
                 span
                 for line in block.get("lines", [])
+                if not (normattiva and _normattiva_running_line(line_text(line), page))
                 for span in line.get("spans", [])
                 if span.get("text", "").strip()
             ]

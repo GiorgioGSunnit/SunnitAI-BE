@@ -5,6 +5,8 @@ from collections import Counter
 from pathlib import Path
 import os
 
+from lex_package.utils.pdf_extract import is_normattiva_line
+
 
 
 _HEADER_RE = re.compile(
@@ -54,6 +56,8 @@ _CAPS_TITLE_RE = re.compile(
 
 
 _FOOTER_CORE = re.compile(r"^(\d+)?\s*(.*?)\s*(\d+)?$", re.S)
+# An article heading block, as parser_regolamento reads it ("Art. 18", "Articolo 3").
+_ARTICLE_HEADING = re.compile(r"^(?:A[Rr][Tt]\.|A(?:RTICOLO|rticolo))\s*\d")
 
 
 def _header_core(text):
@@ -82,11 +86,22 @@ def identify_repeated_headers_footers(doc, min_repeats=3):
     for i, page in enumerate(doc):
         height = page.rect.height
         blocks = sorted((b for b in page.get_text("blocks") if len(b[4].strip()) >= 5), key=lambda b: b[1])
+        normattiva = any(is_normattiva_line(line) for b in blocks for line in b[4].split("\n"))
         # Only the first and last two blocks of a page can be running headers or
         # footers; annotations repeated near them ("Note:", "In vigore dal ...",
         # note tails) are body text and stay.
         for block in blocks[:2] + blocks[-2:] if len(blocks) > 4 else blocks:
             text = block[4].strip()
+            # On a Normattiva print (its running header and footer are known,
+            # see pdf_extract) an "Art. N" block opening the page is the article's
+            # heading: without its number it read "art." on every such page and
+            # was removed from all of them, merging the article into the previous
+            # one (L. 689/1981 art. 18 inside art. 17, 29 headings of d.P.R.
+            # 115/2002, 8 of D.Lgs. 81/2015). Elsewhere an "Art. N" at the top can
+            # be a running head (Costituzione 2026 has them, inside its header
+            # block), so nothing changes there.
+            if normattiva and _ARTICLE_HEADING.match(text):
+                continue
             y0 = block[1]
             pos = "top" if y0 < height * 0.2 else "bottom" if y0 > height * 0.90 else None
             core = _header_core(text) if pos else ""

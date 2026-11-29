@@ -195,6 +195,21 @@ def _infer_legal_source(document_name: str) -> tuple[str, str]:
     return "Fonte non classificata", "Fonte non determinata automaticamente."
 
 
+def _document_type(document_name: str) -> str:
+    """The Document's type from the prefix of its name (a leading BOM skipped, as
+    batch_ingest does): "special" for [SPECIAL] (dottrina), "interpretation" for
+    [PENALE] / [CIVILE], "ccnl" for [CCNL] (batch_ingest's own fast path writes the
+    same), otherwise "primary" -- primary law, whatever else the name says."""
+    name = (document_name or "").strip().lstrip("\ufeff").strip().upper()
+    if name.startswith("[SPECIAL]"):
+        return "special"
+    if name.startswith("[PENALE]") or name.startswith("[CIVILE]"):
+        return "interpretation"
+    if name.startswith("[CCNL]"):
+        return "ccnl"
+    return "primary"
+
+
 def _vector_from_flat_record(r: dict) -> list[float]:
     """Estrae il vettore numerico dal flatten (Vettore / Embedding Raw), mai la stringa Embedding."""
     for key in ("Vettore", "Embedding Raw"):
@@ -220,6 +235,7 @@ def build_neo4j_graph_payload(
     *,
     file_name: str | None = None,
     pdf_path: str | None = None,
+    document_name_from_sidecar: bool = False,
 ) -> dict:
     """
     Build a Neo4j-ready JSON payload from flattened analysis records.
@@ -251,6 +267,9 @@ def build_neo4j_graph_payload(
         document_hash: Hash SHA del documento.
         file_name: Nome del file originale sul filesystem (può differire dal titolo ufficiale).
         pdf_path: Percorso al PDF su disco; se fornito abilita l'estrazione LLM dei metadati.
+        document_name_from_sidecar: True when ``document_name`` is the content of a
+            ``.name`` sidecar (batch_ingest): it is the Document's name, and the title
+            the metadata step extracts is only stored as ``extracted_title``.
     """
     records = flattened_records or []
     doc_node_id = f"LEGAL_DOC::{document_hash}"
@@ -282,24 +301,19 @@ def build_neo4j_graph_payload(
         except Exception as _meta_exc:
             logger.warning("Metadata extraction skipped: %s", _meta_exc)
 
-    # Resolve display name: prefer LLM-extracted title, fall back to document_name
+    # Resolve display name: a .name sidecar's name wins; otherwise prefer the
+    # LLM-extracted title, fall back to document_name. The extracted title is
+    # always kept as extracted_title.
+    extracted_title = (extracted_metadata.document_name if extracted_metadata else None) or None
     official_document_name = (
-        extracted_metadata.document_name
-        if extracted_metadata and extracted_metadata.document_name
+        extracted_title
+        if extracted_title and not document_name_from_sidecar
         else document_name
     )
 
     doc_date = _extract_first_date(document_name)
     source_name, source_desc = _infer_legal_source(document_name)
-    is_special = document_name.strip().upper().startswith("[SPECIAL]")
-
-    normalized_doc_name = document_name.strip().lstrip("﻿").strip()
-    if is_special:
-        document_type = "special"
-    elif normalized_doc_name.upper().startswith("[PENALE]") or normalized_doc_name.upper().startswith("[CIVILE]"):
-        document_type = "interpretation"
-    else:
-        document_type = "primary"
+    document_type = _document_type(document_name)
 
     add_node(
         doc_node_id,
@@ -307,6 +321,7 @@ def build_neo4j_graph_payload(
         {
             "id": doc_node_id,
             "name": official_document_name,
+            "extracted_title": extracted_title,
             "file_name": file_name or document_name,
             "description": "",
             "date_enacted": extracted_metadata.issue_date or doc_date if extracted_metadata else doc_date,
@@ -415,7 +430,11 @@ def build_neo4j_graph_payload(
         # the article's, and a title in front ("giurisdizione_dei_giudici.1",
         # c.p.c. arts. 1-20) hides it from lookup by number. _is_legal_code
         # alone missed names like "xxx_Codice Civile" ("_" is a word character).
-        if art and art.isdigit() and int(art) <= 20 and not _is_legal_code and not _is_article_heading:
+        # Never for primary law (anything not dottrina / interpretation / CCNL),
+        # whatever its name says: "Depenalizzazione e Sanzioni Amministrative
+        # 2026" (L. 689/1981) has no legal-code word.
+        if (document_type != "primary" and art and art.isdigit() and int(art) <= 20
+                and not _is_legal_code and not _is_article_heading):
             # Build prefix from most specific available hierarchy level
             prefix = ""
             if _capitolo and not re.match(r'^\d+$', _capitolo):

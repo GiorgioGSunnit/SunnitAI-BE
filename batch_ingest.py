@@ -17,6 +17,8 @@ Settings (environment or /opt/sunnitai-be/.env):
 Document name is derived from filename stem, with common normalizations.
 Override by placing a .name file alongside the PDF:
     "Codice Penale - 2026.pdf" + "Codice Penale - 2026.name" containing "Codice Penale 2026"
+The sidecar's name is the Document's name: the title the metadata step extracts
+from the PDF is stored as extracted_title, never as name.
 """
 import asyncio
 import hashlib
@@ -55,11 +57,21 @@ logging.basicConfig(
 logger = logging.getLogger("batch_ingest")
 
 
+def sidecar_name(pdf_path: Path) -> str | None:
+    """The content of the .name sidecar next to the PDF, without a leading BOM
+    (stripped as the [SPECIAL]/[CCNL] prefix checks strip it) and surrounding
+    whitespace; None when there is no sidecar or it is empty."""
+    name_file = pdf_path.with_suffix(".name")
+    if not name_file.exists():
+        return None
+    return name_file.read_text(encoding="utf-8").strip().lstrip('\ufeff').strip() or None
+
+
 def doc_name_from_pdf(pdf_path: Path) -> str:
     """Derive document name from .name sidecar file or filename stem."""
-    name_file = pdf_path.with_suffix(".name")
-    if name_file.exists():
-        return name_file.read_text().strip()
+    name = sidecar_name(pdf_path)
+    if name:
+        return name
     stem = pdf_path.stem
     import re
     # Only strip trailing year when it's the ONLY suffix after the document name
@@ -93,6 +105,7 @@ def check_embeddings(doc_name: str, result: str) -> None:
 def ingest_one(pdf_path: Path) -> bool:
     """Full pipeline for a single PDF. Returns True on success."""
     doc_name  = doc_name_from_pdf(pdf_path)
+    named_by_sidecar = sidecar_name(pdf_path) is not None
     file_name = pdf_path.name
     logger.info("START ▶ %s → '%s'", file_name, doc_name)
     t_start = time.perf_counter()
@@ -370,6 +383,8 @@ def ingest_one(pdf_path: Path) -> bool:
             document_hash=doc_hash,
             file_name=file_name,
             pdf_path=str(pdf_path),
+            # The sidecar's name wins over the title extracted from the PDF.
+            document_name_from_sidecar=named_by_sidecar,
         )
         logger.info("  [3/4] done %.1fs", time.perf_counter() - t)
 
