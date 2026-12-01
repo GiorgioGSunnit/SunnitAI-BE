@@ -164,6 +164,55 @@ DOC_CODE_FROM_STEM_PATTERN = re.compile(
     r"(?P<a>\d{4,5})[RD](?P<b>\d{3,4})(?:_|$)", flags=re.IGNORECASE
 )
 MAX_HEADING_LENGTH = 100
+# 1 Dec 2026 (rule B, Antonelo's ingest reply): the line after «Art. N» is a rubrica only if it reads as one -- not a
+# comma's opening («1.», «1)», «a)», «1-bis.») and within MAX_HEADING_LENGTH; else the title is empty and the line stays
+# in the content (a law printed without rubriche gave «1. Il datore …» as titolo_articolo and lost it from plain_text:
+# 245 such headings since October). A rubrica printed on two lines is read whole (RUBRICA_CONTINUES).
+COMMA_MARKER_PATTERN = re.compile(
+    r"^\s*(?:\d+(?:[\s-]*(?:bis|ter|quater|quinquies|sexies|septies|octies|novies|nonies|decies))?\s*[.)]"
+    r"|[a-z]{1,2}\))(?:\s|$)", re.IGNORECASE)
+
+
+RUBRICA_MAX_LINES = 3            # a rubrica wrapped on more lines than this is read as its first three
+RUBRICA_MAX_CHARS = 400
+
+
+def rubrica_lines(lines: Sequence[str], start: int, max_length: int = MAX_HEADING_LENGTH) -> list[str]:
+    """Rule B: the lines from `start` that are the article's rubrica -- [] when the line there is no rubrica.
+
+    Never a comma's opening (COMMA_MARKER_PATTERN) nor an empty line. The rubrica goes on to the next
+    line (up to RUBRICA_MAX_LINES) while a parenthesis it opened is still open, or when it has no closing stop and the
+    next line opens in lower case -- never into a comma's opening. Within max_length it is a rubrica. A first line
+    longer than max_length is one only in Normattiva's parentheses («(…», «((…») or when a comma's opening follows
+    it: on the 23 Normattiva PDFs of 1 Dec, rubriche and body lines alike ran 102-130 characters (the print's width);
+    the length alone took 79 real rubriche out for 13 body lines (L. 604/1966, which has none)."""
+    if start >= len(lines):
+        return []
+    first = lines[start].strip()
+    if not first or COMMA_MARKER_PATTERN.match(first):
+        return []
+    take = [first]
+    i = start + 1
+    while i < len(lines) and len(take) < RUBRICA_MAX_LINES:
+        nxt = lines[i].strip()
+        if not nxt or COMMA_MARKER_PATTERN.match(nxt) or article_heading_match(nxt) is not None:
+            break
+        text = " ".join(take)
+        open_paren = text.count("(") > text.count(")")
+        goes_on = text[-1] not in ".;:)]" and nxt[0].islower()
+        if not (open_paren or goes_on) or len(text) + 1 + len(nxt) > RUBRICA_MAX_CHARS:
+            break
+        if goes_on and not open_paren and len(first) <= max_length and len(text) + 1 + len(nxt) > max_length:
+            break               # a short line and its continuation past a heading's length: a sentence, not a rubrica
+        take.append(nxt)
+        i += 1
+    if len(first) > max_length:
+        after = lines[i].strip() if i < len(lines) else ""
+        if not first.startswith("(") and not COMMA_MARKER_PATTERN.match(after):
+            return []
+    return take
+
+
 DEFAULT_MIN_REPEATS = 5
 
 ESTENSIONE_MAP = {None: 1, **ORDINAL}
@@ -404,6 +453,7 @@ class ArticleCollector:
 
 class RegulationParser:
     _inline_title = INLINE_TITLE_PATTERN      # parse_from_lines sets it per document
+    _rubrica_rule = False                     # and this (rule B: rubrica_lines)
 
     def __init__(
         self,
@@ -459,6 +509,8 @@ class RegulationParser:
             if normattiva_print or _UNTAGGED.get()
             else INLINE_TITLE_PATTERN
         )
+        # 1 Dec 2026: rule B (rubrica_lines) for the same documents; a tagged one reads the next line as main
+        self._rubrica_rule = bool(normattiva_print or _UNTAGGED.get())
         repeated_lookup = set(repeated_lines or [])
         collector = ArticleCollector(
             document_name=document_name,
@@ -520,7 +572,7 @@ class RegulationParser:
         page_num: int,
         allegato_mode: bool = False,
     ) -> None:
-        title_pending = False
+        title_pending = 0          # rule B: the rubrica's lines still to keep out of the content
         for idx, line in enumerate(lines):
             # One line late, across pages too: a heading is never its own context.
             if collector.pending_line is not None:
@@ -544,7 +596,7 @@ class RegulationParser:
                 collector.enter_allegato(allegato)
             if collector.current and not match:
                 if title_pending:
-                    title_pending = False
+                    title_pending -= 1
                 else:
                     collector.add_content(line)
 
@@ -563,10 +615,18 @@ class RegulationParser:
 
                 if sequence.is_valid:
                     inline_title_match = self._inline_title.search(header)
+                    # rule B: with no title inline, the next line(s) only if they read as a rubrica
+                    rubrica = (
+                        []
+                        if inline_title_match
+                        else rubrica_lines(lines, idx + 1, self.max_heading_length)
+                        if self._rubrica_rule
+                        else lines[idx + 1:idx + 2]           # a tagged document: main's next line
+                    )
                     title_line = (
                         inline_title_match.group(1).strip()
                         if inline_title_match
-                        else (lines[idx + 1] if idx + 1 < len(lines) else "")
+                        else " ".join(rubrica)
                     )
                     codicearticolo = self._extract_article_code(
                         lines, idx + 1
@@ -582,11 +642,10 @@ class RegulationParser:
                         title_line=title_line,
                         article_code=codicearticolo,
                     )
-                    # Only skip the next line when the title was NOT inline
-                    # (i.e. the next line IS the title). When the title was
-                    # found inline, the next line is real content and must
-                    # not be skipped.
-                    title_pending = inline_title_match is None
+                    # Only skip the next line(s) when they ARE the title (rule B: never a comma's
+                    # opening nor an over-long line). When the title was found inline, the next line
+                    # is real content and must not be skipped.
+                    title_pending = len(rubrica)
                 else:
                     collector.add_content(line)
             elif len(line) > self.max_heading_length:

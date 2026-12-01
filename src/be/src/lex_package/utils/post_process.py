@@ -175,10 +175,29 @@ def _generate_section_title(
             timeout=15,
         )
         resp.raise_for_status()
-        title = resp.json()["choices"][0]["message"]["content"].strip()
-        return title.strip('"\'.,')
+        return usable_title(resp.json()["choices"][0]["message"]["content"])
     except Exception:
         return ""
+
+
+TITLE_MAX_WORDS = 12
+
+
+def usable_title(reply: str) -> str:
+    """1 Dec 2026 (rule B2, Antonelo's ingest reply): the generated title as written, or "" when the reply is not one
+    -- a letter outside the Latin script (321 titles held Chinese or Japanese model chatter: «Procedura di concordato
+    预防措施不足 …»), a newline, a «Titolo:» prefix, more than TITLE_MAX_WORDS words."""
+    import unicodedata
+    title = (reply or "").strip()
+    if not title or "\n" in title or "\r" in title:
+        return ""
+    if re.match(r"titolo\s*:", title, re.IGNORECASE):
+        return ""
+    if any(c.isalpha() and not unicodedata.name(c, "").startswith("LATIN") for c in title):
+        return ""
+    if len(title.split()) > TITLE_MAX_WORDS:
+        return ""
+    return title.strip('"\'.,')
 
 
 # ── Label conversion (SCREAMING_SNAKE_CASE → PascalCase) ──────────────────────
