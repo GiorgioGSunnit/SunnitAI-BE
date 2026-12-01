@@ -1,3 +1,5 @@
+import contextlib
+import contextvars
 import hashlib
 import logging
 import re
@@ -78,6 +80,39 @@ INLINE_TITLE_WHOLE_NUMBER_PATTERN = re.compile(
     r"(?![-\s]*(?:" + _ESTENSIONI + r")\b)(.+)$",
     re.IGNORECASE,
 )
+# Lo stesso pattern a numero intero vale per ogni documento senza etichetta (nessun
+# [PENALE] / [CIVILE] / [SPECIAL] / [CCNL] nel nome: una legge, una circolare), anche
+# fuori da Normattiva: sul "Art. 18" il pattern di main prendeva "8" come rubrica. Un
+# documento etichettato legge come main (sentenze, dottrina, CCNL: i percorsi
+# etichettati restano byte per byte quelli di main). Lo decide il primo che lo sa:
+# batch_ingest dal nome del documento (che il sidecar può dare), altrimenti parse.parse
+# dal nome che riceve (untagged_document); chi usa RegulationParser direttamente legge
+# come main.
+TAG_PATTERN = re.compile(r"^\s*\[(?:PENALE|CIVILE|SPECIAL|CCNL)\]", re.IGNORECASE)
+_UNTAGGED = contextvars.ContextVar("untagged_document", default=None)    # None: not decided
+
+
+def tagged_name(name: str | None) -> bool:
+    """The document name carries one of the four tags (a BOM before it aside)."""
+    return bool(TAG_PATTERN.match(str(name or "").lstrip("\ufeff")))
+
+
+@contextlib.contextmanager
+def untagged_document(name: str | None):
+    """While parsing the document *name*: an untagged one reads its inline rubrica with
+    the whole number (INLINE_TITLE_WHOLE_NUMBER_PATTERN), a tagged one as main. A decision
+    already made holds (batch_ingest's, by the document's name: the file name parse later
+    receives may not carry the sidecar's tag)."""
+    if _UNTAGGED.get() is not None:
+        yield
+        return
+    token = _UNTAGGED.set(not tagged_name(name))
+    try:
+        yield
+    finally:
+        _UNTAGGED.reset(token)
+
+
 # Testi consolidati in cui il decreto approva un codice allegato (es. D.Lgs.
 # 104/2010, codice del processo amministrativo = Allegato 1): le rubriche sono
 # "Allegato 1 - Art. 112 ..." e la numerazione riparte in ogni allegato.
@@ -416,10 +451,13 @@ class RegulationParser:
         repeated_lines: Sequence[str] | None = None,
         normattiva_print: bool = False,
     ) -> list[dict]:
-        """*normattiva_print*: the rubrica inline only with the article's number and
-        estensione whole (INLINE_TITLE_WHOLE_NUMBER_PATTERN)."""
+        """*normattiva_print*, or an untagged document (untagged_document): the rubrica
+        inline only with the article's number and estensione whole
+        (INLINE_TITLE_WHOLE_NUMBER_PATTERN); a tagged one as main (INLINE_TITLE_PATTERN)."""
         self._inline_title = (
-            INLINE_TITLE_WHOLE_NUMBER_PATTERN if normattiva_print else INLINE_TITLE_PATTERN
+            INLINE_TITLE_WHOLE_NUMBER_PATTERN
+            if normattiva_print or _UNTAGGED.get()
+            else INLINE_TITLE_PATTERN
         )
         repeated_lookup = set(repeated_lines or [])
         collector = ArticleCollector(

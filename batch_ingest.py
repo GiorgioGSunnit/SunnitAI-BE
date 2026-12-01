@@ -380,7 +380,10 @@ def ingest_one(pdf_path: Path) -> bool:
         logger.info("  [1/4] parse + LLM analysis")
         from lex_package.analisi import analisi, consolida_analisi
         t = time.perf_counter()
-        raw          = asyncio.run(analisi(str(pdf_path), file_name))
+        # the inline rubrica read by the document's name (its sidecar's tag), not the file name
+        from lex_package.parsing_utils.parser_regolamento import untagged_document
+        with untagged_document(doc_name):
+            raw      = asyncio.run(analisi(str(pdf_path), file_name))
         consolidated = asyncio.run(consolida_analisi(raw))
         logger.info("  [1/4] done %.1fs", time.perf_counter() - t)
 

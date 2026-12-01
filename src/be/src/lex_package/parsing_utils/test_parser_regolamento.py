@@ -195,6 +195,31 @@ def test_elsewhere_the_rubrica_inline_is_read_as_before():
     assert "(Sequestro)" in titles["Art. 19"][0]
 
 
+def test_an_untagged_document_reads_the_rubrica_inline_with_the_whole_number():
+    # 1 Dec 2026: a law outside Normattiva, a circular -- any document with no tag in its name.
+    from lex_package.parsing_utils.parser_regolamento import untagged_document
+    for name in ("Statuto dei Lavoratori 2026", "Circolare n. 285 del 17 dicembre 2013"):
+        with untagged_document(name):
+            titles = _titles(False)
+        assert list(titles) == ["Art. 17", "Art. 18", "Art. 18-bis", "Art. 19"], name
+        assert "(Ordinanza-ingiunzione)" in titles["Art. 18"][0], name
+        assert "(Ordinanza-ingiunzione)" not in titles["Art. 18"][1], name
+        assert "(Pagamento in misura ridotta)" in titles["Art. 18-bis"][0], name
+
+
+def test_a_tagged_document_reads_it_as_main_and_the_first_decision_holds():
+    from lex_package.parsing_utils.parser_regolamento import tagged_name, untagged_document
+    for name in ("[PENALE] Cass. pen. Sez. IV", "\ufeff[CIVILE] Cass. civ. Sez. III", "[SPECIAL] Manuale",
+                 " [ccnl] Commercio"):
+        assert tagged_name(name), name
+        with untagged_document(name):
+            assert "(Ordinanza-ingiunzione)" in _titles(False)["Art. 18"][1], name      # as main
+    with untagged_document("[CCNL] Commercio"):         # batch_ingest's decision, by the document's name
+        with untagged_document("ccnl_commercio.pdf"):   # parse's, by the file name: the first holds
+            assert "(Ordinanza-ingiunzione)" in _titles(False)["Art. 18"][1]
+    assert "(Ordinanza-ingiunzione)" in _titles(False)["Art. 18"][1]                    # reset after
+
+
 def test_sequence_prefixes_and_canonical_suffixes_survive_flatten():
     names = _section_names([_record("prel-Articolo1"), _record("Articolo21-noviesannullamentod'ufficio"),
                             _record("att-Articolo111-bis"), _record("Articolo52termini")], "Codice")

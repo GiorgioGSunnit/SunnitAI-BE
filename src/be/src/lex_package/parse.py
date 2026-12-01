@@ -2,7 +2,7 @@ import json
 import re
 from pathlib import Path
 
-from .parsing_utils.parser_regolamento import parser as parser_documento
+from .parsing_utils.parser_regolamento import parser as parser_documento, untagged_document
 from .parsing_utils.parser_articolo import parser_articolo
 from .parsing_utils.parser_indice import parser_indice
 from .parsing_utils.parser_capitolo import parser_capitolo
@@ -143,6 +143,19 @@ def _build_hierarchy(articolo: dict) -> list[str]:
 # ─── Main parse entry point ───────────────────────────────────────────────────
 
 def parse(
+    pdf_path,
+    pdf_name,
+    output_file_path_str: str | None = None,
+    template_hint: str | None = None,
+) -> list[dict]:
+    """Parse *pdf_path* and return the articoli list (_parse), the regulation parser told
+    whether the document is untagged (parser_regolamento.untagged_document: an untagged
+    document's inline rubrica is read with the article's number whole)."""
+    with untagged_document(pdf_name):
+        return _parse(pdf_path, pdf_name, output_file_path_str, template_hint)
+
+
+def _parse(
     pdf_path,
     pdf_name,
     output_file_path_str: str | None = None,
