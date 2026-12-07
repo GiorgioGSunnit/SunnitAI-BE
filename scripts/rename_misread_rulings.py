@@ -9,7 +9,9 @@ DRY RUN BY DEFAULT: only MATCH / RETURN. --write renames.
 
 Usage (on be2, BE virtualenv; the .env is read from the folder above scripts/, as batch_ingest reads it):
     venv/bin/python scripts/rename_misread_rulings.py --sections <V2>/data/ruling_sections.json
-    venv/bin/python scripts/rename_misread_rulings.py --sections <V2>/data/ruling_sections.json --write
+    venv/bin/python scripts/rename_misread_rulings.py --sections <V2>/data/ruling_sections.json --write --undo UNDO.json
+    venv/bin/python scripts/rename_misread_rulings.py --restore UNDO.json            # dry run: what it would put back
+    venv/bin/python scripts/rename_misread_rulings.py --restore UNDO.json --write    # the old names back
 
 The section table is V2's data/ruling_sections.json, read from the path given -- the one table V2 prints its
 chambers from; this script holds none. Every run prints the file's sha256, its «confirmed» flag and its codes,
@@ -29,6 +31,16 @@ not in the table, the document_type of the misread.
 transaction; a Document whose name changed since it was read, or that already has name_misread_7dec, is
 left alone and counted. A Document renamed is not renamed again by a later run (its name holds «Cass.»): run
 --write once the table is confirmed.
+
+--undo PATH (required with --write): before any write, the JSON file {hash: {file_name, old_name, new_name}} of every
+Document to be renamed -- written whole, never over an existing file; the run stops before the graph if it cannot be
+written. A Document with no hash, or whose hash another Document to be renamed shares, is not renamed (no key to
+undo it by), and counted; one already holding name_misread_7dec is not in the file (--write leaves it alone).
+
+--restore PATH: the old names back from an --undo file -- dry run by default, --write restores. Each entry is found by
+its hash and file_name; only a Document still named the new name and holding the old one in name_misread_7dec (what
+--write set) gets the old name back, name_misread_7dec removed. Counted apart: already the old name, named otherwise
+since, not in the graph. --sections is not read.
 """
 from __future__ import annotations
 
@@ -54,11 +66,11 @@ _RULING_NAME = re.compile(r"cass\.|(?<!\w)n\.", re.IGNORECASE)
 RULINGS = """
     MATCH (d:Document) WHERE d.file_name IS NOT NULL
     RETURN elementId(d) AS eid, d.name AS name, d.file_name AS file_name, d.document_type AS document_type,
-           d.name_misread_7dec AS saved
+           d.name_misread_7dec AS saved, d.hash AS hash
     UNION ALL
     MATCH (d:LEGAL_DOC) WHERE d.file_name IS NOT NULL AND NOT d:Document
     RETURN elementId(d) AS eid, d.name AS name, d.file_name AS file_name, d.document_type AS document_type,
-           d.name_misread_7dec AS saved
+           d.name_misread_7dec AS saved, d.hash AS hash
 """
 RENAME = f"""
     UNWIND $rows AS row
@@ -66,6 +78,13 @@ RENAME = f"""
     SET d.{SAVED} = d.name, d.name = row.new
     RETURN count(d) AS renamed
 """
+RESTORE = f"""
+    UNWIND $rows AS row
+    MATCH (d) WHERE elementId(d) = row.eid AND d.name = row.new AND d.{SAVED} = row.old
+    SET d.name = row.old REMOVE d.{SAVED}
+    RETURN count(d) AS restored
+"""
+UNDO_KEYS = ("file_name", "old_name", "new_name")
 
 
 def ruling_file(file_name: Optional[str]) -> bool:
@@ -141,6 +160,13 @@ class Neo4jRulings:
         with self.driver.session(database=self.database) as session:
             return session.execute_write(work)
 
+    def restore(self, rows: list[dict]) -> int:
+        def work(tx):
+            return tx.run(RESTORE, rows=rows).single()["restored"]
+
+        with self.driver.session(database=self.database) as session:
+            return session.execute_write(work)
+
     def close(self) -> None:
         self.driver.close()
 
@@ -148,6 +174,79 @@ class Neo4jRulings:
 def connect() -> tuple[Neo4jRulings, str]:
     graph, where = common.connect()
     return Neo4jRulings(graph.driver, graph.database), where
+
+
+def undo_target(path: Path) -> Path:
+    """--undo's path, checked before the graph: never an existing file, its folder there."""
+    path = Path(path)
+    if path.exists():
+        raise SystemExit(f"--undo {path}: exists -- never overwritten (an earlier run's undo file?); give a new path")
+    if not path.parent.is_dir():
+        raise SystemExit(f"--undo {path}: no folder {path.parent}")
+    return path
+
+
+def write_undo(path: Path, undo: dict) -> str:
+    """The undo file, written whole (a .tmp beside it, then renamed) and read back; its sha256."""
+    path = undo_target(path)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(undo, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    if json.loads(path.read_text(encoding="utf-8")) != undo:
+        raise SystemExit(f"--undo {path}: read back differs -- nothing renamed")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def read_undo(path: Path) -> dict:
+    """An --undo file: {hash: {file_name, old_name, new_name}}, every value a string; SystemExit otherwise."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"--restore {path}: unreadable ({exc.__class__.__name__})")
+    if not isinstance(data, dict):
+        raise SystemExit(f"--restore {path}: not an --undo file (no {{hash: entry}} map)")
+    for h, e in data.items():
+        if not (isinstance(e, dict) and all(isinstance(e.get(k), str) and e.get(k) for k in UNDO_KEYS)):
+            raise SystemExit(f"--restore {path}: entry {h!r} is not {{{', '.join(UNDO_KEYS)}}}")
+    return data
+
+
+def restore(args, graph, where: str, undo: dict) -> int:
+    log = common.log
+    log(f"graph: {where} -- {'WRITE' if args.write else 'DRY RUN (nothing is written)'}")
+    log(f"undo file: {args.restore} ({len(undo)} entries; sha256 "
+        f"{hashlib.sha256(Path(args.restore).read_bytes()).hexdigest()})")
+    by_hash: dict[str, list[dict]] = {}
+    for d in graph.documents():
+        if d.get("hash"):
+            by_hash.setdefault(d["hash"], []).append(d)
+    rows, states = [], Counter()
+    log("")
+    for h, e in sorted(undo.items(), key=lambda kv: (kv[1]["old_name"], kv[1]["file_name"])):
+        found = [d for d in by_hash.get(h, []) if d.get("file_name") == e["file_name"]]
+        mine = [d for d in found if d.get("name") == e["new_name"] and d.get("saved") == e["old_name"]]
+        if mine:
+            states["restore"] += len(mine)
+            rows += [{"eid": d["eid"], "new": e["new_name"], "old": e["old_name"]} for d in mine]
+            log(f"   {e['file_name']} -> «{e['new_name']}» -> «{e['old_name']}»")
+        elif not found:
+            states["missing"] += 1
+            log(f"   {e['file_name']} -> (no Document of this hash and file in the graph)")
+        elif all(d.get("name") == e["old_name"] for d in found):
+            states["already"] += 1
+        else:
+            states["other"] += 1
+            log(f"   {e['file_name']} -> «{found[0].get('name')}» -> (left alone: not the name --write set)")
+    log("")
+    log(f"entries: {len(undo)}; {'restoring' if args.write else 'would restore'}: {states['restore']}; already the old "
+        f"name: {states['already']}; named otherwise since: {states['other']}; not in the graph: {states['missing']}")
+    if not args.write:
+        return 0
+    restored = 0
+    for i in range(0, len(rows), BATCH):
+        restored += graph.restore(rows[i:i + BATCH])
+    log(f"restored: {restored}; left alone (name changed since read): {len(rows) - restored}")
+    return 0
 
 
 def run(args, graph, where: str, table: Table) -> int:
@@ -165,7 +264,8 @@ def run(args, graph, where: str, table: Table) -> int:
     log(f"Documents loaded from a ruling's file: {len(rulings)}; named as a ruling («Cass.» or «n.»): "
         f"{len(rulings) - len(misread)}; statute-like name: {len(misread)}")
 
-    rows, unknown, unread = [], Counter(), 0
+    rows, undo, unknown, unread, unkeyed = [], {}, Counter(), 0, Counter()
+    hashes = Counter(d.get("hash") for d in misread if d.get("hash") and d.get("saved") is None)
     log("")
     for d in misread:
         new, code = proposed(d["file_name"], table)
@@ -173,10 +273,17 @@ def run(args, graph, where: str, table: Table) -> int:
             unread += 1
             log(f"   {d['file_name']} -> «{d.get('name')}» -> (no name: V2 reads no estremi from this file name)")
             continue
+        if not d.get("hash") or hashes[d["hash"]] > 1:
+            why = "no hash" if not d.get("hash") else "hash shared"
+            unkeyed[why] += 1
+            log(f"   {d['file_name']} -> «{d.get('name')}» -> (not renamed: {why}, no key to undo it by)")
+            continue
         if code[:1] not in table.codes:
             unknown[code] += 1
         log(f"   {d['file_name']} -> «{d.get('name')}» -> «{new}»")
-        rows.append({"eid": d["eid"], "old": d.get("name"), "new": new})
+        if d.get("saved") is None:          # one holding name_misread_7dec: RENAME leaves it alone, never in the file
+            rows.append({"eid": d["eid"], "old": d.get("name"), "new": new})
+            undo[d["hash"]] = {"file_name": d["file_name"], "old_name": d.get("name"), "new_name": new}
 
     log("")
     log(f"by current name ({len(misread)} Documents):")
@@ -187,6 +294,8 @@ def run(args, graph, where: str, table: Table) -> int:
             + ", ".join(f"s{code} {n}" for code, n in sorted(unknown.items())))
     if unread:
         log(f"file names V2 reads no estremi from (not renamed): {unread}")
+    if unkeyed:
+        log("not renamed, no key for the undo file: " + ", ".join(f"{why} {n}" for why, n in sorted(unkeyed.items())))
     types = Counter(d.get("document_type") or "(none)" for d in misread)
     log("document_type of these: " + ", ".join(f"{t} {n}" for t, n in sorted(types.items())))
     shared = {name: n for name, n in Counter(r["new"] for r in rows).items() if n > 1}
@@ -200,7 +309,11 @@ def run(args, graph, where: str, table: Table) -> int:
     log(f"{'renaming' if args.write else 'would rename'}: {len(rows)}")
 
     if not args.write:
+        if args.undo:
+            log(f"--undo {args.undo}: not written (dry run) -- it is written with --write, before the first rename")
         return 0
+    digest = write_undo(args.undo, undo)      # before any write: no undo file, no rename
+    log(f"undo file: {args.undo} ({len(undo)} entries; sha256 {digest}) -- the old names back: --restore {args.undo}")
     renamed = 0
     for i in range(0, len(rows), BATCH):
         renamed += graph.rename(rows[i:i + BATCH])
@@ -210,20 +323,36 @@ def run(args, graph, where: str, table: Table) -> int:
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Rulings under a statute-like name: rename from the file (dry run by default).")
-    p.add_argument("--sections", required=True, type=Path,
-                   help="V2's data/ruling_sections.json (the section table V2 prints its chambers from)")
-    p.add_argument("--write", action="store_true", help=f"set the names, the old ones kept in {SAVED}")
+    p.add_argument("--sections", type=Path,
+                   help="V2's data/ruling_sections.json (the section table V2 prints its chambers from); required to rename")
+    p.add_argument("--write", action="store_true", help=f"set the names, the old ones kept in {SAVED} (with --restore: "
+                                                        "put the old names back)")
+    p.add_argument("--undo", type=Path, help="with --write: the undo file written before any write (a new path)")
+    p.add_argument("--restore", type=Path, help="an --undo file: the old names back from it (dry run without --write)")
     return p
 
 
 def main(argv: Optional[list[str]] = None, graph=None, where: str = "") -> int:
-    args = parser().parse_args(argv)
-    table = Table(args.sections)          # before the graph: a wrong path stops the run before any connection
+    p = parser()
+    args = p.parse_args(argv)
+    undo, table = None, None              # every check before the graph: a wrong path stops the run before any connection
+    if args.restore:
+        if args.sections or args.undo:
+            p.error("--restore takes neither --sections nor --undo")
+        undo = read_undo(args.restore)
+    else:
+        if not args.sections:
+            p.error("--sections is required (V2's data/ruling_sections.json)")
+        if args.write and not args.undo:
+            p.error("--write needs --undo PATH: the undo file is written before any rename")
+        if args.write:
+            undo_target(args.undo)
+        table = Table(args.sections)
     own = graph is None
     if own:
         graph, where = connect()
     try:
-        return run(args, graph, where, table)
+        return restore(args, graph, where, undo) if args.restore else run(args, graph, where, table)
     finally:
         if own:
             graph.close()
