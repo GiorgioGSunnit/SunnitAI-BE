@@ -208,6 +208,21 @@ def test_a_document_of_this_very_pdf_is_named_so(script, tmp_path, capsys):
     assert "it is this same PDF: the ingest writes onto it" in out
 
 
+def test_a_document_loaded_from_a_file_of_this_name_under_another_title_is_listed_not_deleted(script, tmp_path,
+                                                                                               capsys):
+    folder = _inputs(tmp_path)
+    graph = _graph()
+    graph.docs.append(_doc("9" * 64, "LEGGE 1 gennaio 2026, n. 1 - Disposizioni", "Nuova Legge 2026.pdf"))
+    graph.docs.append(_doc("8" * 64, "Codice Alfa (testo estratto)", "Codice Alfa - 2026.pdf"))
+    assert script.main([str(folder), "--write", "--all-editions"], graph=graph, where="db") == 0
+    out = capsys.readouterr().out
+    assert ("   Nuova Legge 2026.pdf -> «Nuova Legge 2026» (file name)\n      no Document has this name, but "
+            "«LEGGE 1 gennaio 2026, n. 1 - Disposizioni» (load date unknown) was loaded from a file of this name: "
+            "not matched, not deleted; batch_ingest's dedup does not take it (another title)") in out
+    assert "   loaded from a file of this name under another name: «Codice Alfa (testo estratto)»" in out
+    assert "e-9999" not in graph.deleted and "e-8888" not in graph.deleted
+
+
 def test_a_failed_delete_stops_loudly(script, tmp_path, capsys):
     folder = _inputs(tmp_path)
     assert script.main([str(folder), "--write"], graph=_graph(fail=True), where="db") == 1

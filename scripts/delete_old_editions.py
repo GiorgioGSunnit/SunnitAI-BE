@@ -42,6 +42,9 @@ Per Document: graph name, the file it was loaded from, load date, sections, arti
 Per file: whether a second edition is in the graph -- two or more Documents with the name, or another
 Document the ingest's dedup takes for the same title (another year in the name). Those others are listed
 and never deleted here; batch_ingest deletes them when it ingests the file (unless one is the same PDF).
+Also listed, never deleted: a Document of another name loaded from a file of the same name (Document.file_name)
+-- before 29 Nov (89d4e36) an untagged document took the title the model extracted, even with a sidecar, so an
+old edition can sit under that title; the ingest's dedup does not take it either.
 
 Refused without --all-editions: a Document whose load date is after 16 Oct 2026, and one with no load
 date whose sections are not in the pre-15-Oct id form (nothing shows it was loaded before 16 Oct).
@@ -126,13 +129,14 @@ class Entry:
     name: str                  # the archive name looked up
     how: str                   # "sidecar" / "file name" / "as written"
     sha256: Optional[str] = None
+    file: Optional[str] = None  # the PDF's file name: Document.file_name of what the ingest loaded from it
 
 
 def _file_entry(pdf: Path, label: str) -> Entry:
     name = ingest_name(pdf)
     how = "sidecar" if pdf.with_suffix(".name").exists() else "file name"
     sha = hashlib.sha256(pdf.read_bytes()).hexdigest() if pdf.is_file() else None
-    return Entry(label, name, how, sha)
+    return Entry(label, name, how, sha, pdf.name)
 
 
 def entries_from(paths: list[str], names_file: Optional[str]) -> tuple[list[Entry], list[str]]:
@@ -399,6 +403,13 @@ def at_ingest(entry: Entry, doc: dict) -> str:
     return "batch_ingest's dedup deletes it when it ingests this file"
 
 
+def at_ingest_other_title(entry: Entry, doc: dict) -> str:
+    """The same, for a Document of another title loaded from a file of this name: the dedup does not take it."""
+    if entry.sha256 and doc_hash(doc) == entry.sha256:
+        return "it is this same PDF: the ingest writes onto it"
+    return "batch_ingest's dedup does not take it (another title): after the ingest both stay in the graph"
+
+
 def _forms(held: Holding) -> str:
     order = ("python-hash", "hex", "other")
     return ", ".join(f"{held.forms[k]} {k}" for k in order if held.forms.get(k))
@@ -427,20 +438,24 @@ def run(args, graph, where: str) -> int:
     documents = graph.documents()
     by_name: dict[str, list[dict]] = defaultdict(list)
     by_title: dict[str, list[dict]] = defaultdict(list)
+    by_file: dict[str, list[dict]] = defaultdict(list)
     for d in documents:
         by_name[d["name"]].append(d)
+        if d.get("file_name"):
+            by_file[d["file_name"]].append(d)
         title = dedup_title(d["name"])
         if title:
             by_title[title].append(d)
 
     plan: dict[str, tuple[dict, bool, str, Holding]] = {}
-    new: list[tuple[Entry, list[dict]]] = []
+    new: list[tuple[Entry, list[dict], list[dict]]] = []
     for i, entry in enumerate(entries, 1):
         matched = sorted(by_name.get(entry.name, []), key=lambda d: d["eid"])
         title = dedup_title(entry.name)
         others = [d for d in by_title.get(title, []) if d["name"] != entry.name] if title else []
+        same_file = [d for d in by_file.get(entry.file or "", []) if d["name"] != entry.name and d not in others]
         if not matched:
-            new.append((entry, others))
+            new.append((entry, others, same_file))
             continue
         log("")
         log(f"{i}. {entry.label} -> «{entry.name}» ({entry.how})")
@@ -464,14 +479,20 @@ def run(args, graph, where: str) -> int:
         for d in others:
             log(f"      other edition «{d['name']}» file «{d.get('file_name') or '?'}», load date "
                 f"{load_day(d, ingest) or 'unknown'}: not deleted here; {at_ingest(entry, d)}")
+        for d in same_file:
+            log(f"   loaded from a file of this name under another name: «{d['name']}», load date "
+                f"{load_day(d, ingest) or 'unknown'}: not matched, not deleted; {at_ingest_other_title(entry, d)}")
 
     log("")
     log(f"match nothing (new to the graph): {len(new)}")
-    for entry, others in new:
+    for entry, others, same_file in new:
         log(f"   {entry.label} -> «{entry.name}» ({entry.how})")
         for d in others:
             log(f"      no Document has this name, but the ingest's dedup takes «{d['name']}» (load date "
                 f"{load_day(d, ingest) or 'unknown'}) for the same title: {at_ingest(entry, d)}")
+        for d in same_file:
+            log(f"      no Document has this name, but «{d['name']}» (load date {load_day(d, ingest) or 'unknown'}) "
+                f"was loaded from a file of this name: not matched, not deleted; {at_ingest_other_title(entry, d)}")
 
     chosen = [p for p in plan.values() if p[1]]
     kept = [p for p in plan.values() if not p[1]]
