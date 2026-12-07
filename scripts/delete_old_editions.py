@@ -40,11 +40,15 @@ Per Document: graph name, the file it was loaded from, load date, sections, arti
   CITES      in: edges into its sections (the rulings' citations, scripts/link_ruling_citations.py in V2);
              out: edges from its sections.
 Per file: whether a second edition is in the graph -- two or more Documents with the name, or another
-Document the ingest's dedup takes for the same title (another year in the name). Those others are listed
-and never deleted here; batch_ingest deletes them when it ingests the file (unless one is the same PDF).
-Also listed, never deleted: a Document of another name loaded from a file of the same name (Document.file_name)
--- before 29 Nov (89d4e36) an untagged document took the title the model extracted, even with a sidecar, so an
-old edition can sit under that title; the ingest's dedup does not take it either.
+Document the ingest's dedup takes for the same title (another year in the name); rulings are not editions.
+Listed with their load date, sections and what batch_ingest's dedup does to them at ingest, never deleted
+here: the Documents of another name that the dedup takes for the same title, and those loaded from the same
+file -- Document.file_name equal to the file's name with dashes, underscores, spaces and case ignored
+(file_slug). Before 29 Nov (89d4e36) an untagged document took the title the model extracted, even with a
+sidecar, so an old edition can sit under that title.
+
+Never deleted, even with --all-editions: a Document loaded from a ruling's file (batch_ingest.is_ruling_file,
+snpen@s10@a2025@n03342@tS), whatever its name -- batch_ingest's dedup spares it too.
 
 Refused without --all-editions: a Document whose load date is after 16 Oct 2026, and one with no load
 date whose sections are not in the pre-15-Oct id form (nothing shows it was loaded before 16 Oct).
@@ -119,6 +123,20 @@ def dedup_title(name: str) -> str:
     """The title the ingest's dedup compares (graph_writer.find_document_by_name)."""
     from lex_package.utils.graph_writer import _normalize_title
     return _normalize_title(name or "")
+
+
+def ruling_file(file_name: Optional[str]) -> bool:
+    """batch_ingest.is_ruling_file: a Document loaded from a ruling's file, which the ingest's dedup never deletes."""
+    ingest = _ingest_module()
+    if not hasattr(ingest, "is_ruling_file"):
+        raise SystemExit("batch_ingest.py beside this script has no is_ruling_file: copy the rule-b batch_ingest.py first")
+    return ingest.is_ruling_file(file_name)
+
+
+def file_slug(file_name: Optional[str]) -> str:
+    """A file name with dashes, underscores and spaces dropped and case ignored:
+    «Codice Alfa - 2026.pdf», «codice_alfa_2026.pdf» and «CodiceAlfa-2026.PDF» are one file."""
+    return re.sub(r"[-_\s]+", "", file_name or "").lower()
 
 
 # ── input ────────────────────────────────────────────────────────────────────
@@ -283,9 +301,12 @@ def load_day(doc: dict, ingest: IngestLog) -> Optional[date]:
     return ingest.last_day.get(doc_hash(doc))
 
 
-def decide(day: Optional[date], held: Holding, all_editions: bool) -> tuple[bool, str]:
-    """(deletable, why). Deletable without --all-editions only with something showing it was loaded on
-    or before 16 Oct: its load date, or, with none, sections in the pre-15-Oct id form."""
+def decide(day: Optional[date], held: Holding, all_editions: bool, ruling: bool = False) -> tuple[bool, str]:
+    """(deletable, why). Never a Document loaded from a ruling's file, as the ingest's dedup never deletes one.
+    Deletable without --all-editions only with something showing it was loaded on or before 16 Oct: its load
+    date, or, with none, sections in the pre-15-Oct id form."""
+    if ruling:
+        return False, "its source file is a ruling's: never deleted here (nor by batch_ingest's dedup), even with --all-editions"
     if all_editions:
         return True, "--all-editions"
     if day is not None:
@@ -396,17 +417,16 @@ def connect() -> tuple[Neo4jGraph, str]:
 # ── report ───────────────────────────────────────────────────────────────────
 
 def at_ingest(entry: Entry, doc: dict) -> str:
-    """What batch_ingest does to this Document when it ingests the entry's file: its dedup deletes every
-    Document of the same normalised title except the one with the file's own hash, which it writes onto."""
+    """What batch_ingest does to this Document when it ingests the entry's file: it writes onto the one with
+    the file's own hash; its dedup never deletes one loaded from a ruling's file; it deletes the others whose
+    normalised title is the file's name's (find_document_by_name); a Document of another title stays."""
     if entry.sha256 and doc_hash(doc) == entry.sha256:
         return "it is this same PDF: the ingest writes onto it"
-    return "batch_ingest's dedup deletes it when it ingests this file"
-
-
-def at_ingest_other_title(entry: Entry, doc: dict) -> str:
-    """The same, for a Document of another title loaded from a file of this name: the dedup does not take it."""
-    if entry.sha256 and doc_hash(doc) == entry.sha256:
-        return "it is this same PDF: the ingest writes onto it"
+    if ruling_file(doc.get("file_name")):
+        return "batch_ingest's dedup never deletes it: its source file is a ruling's"
+    title = dedup_title(entry.name)
+    if title and dedup_title(doc.get("name") or "") == title:
+        return "batch_ingest's dedup deletes it when it ingests this file"
     return "batch_ingest's dedup does not take it (another title): after the ingest both stay in the graph"
 
 
@@ -441,58 +461,78 @@ def run(args, graph, where: str) -> int:
     by_file: dict[str, list[dict]] = defaultdict(list)
     for d in documents:
         by_name[d["name"]].append(d)
-        if d.get("file_name"):
-            by_file[d["file_name"]].append(d)
+        if file_slug(d.get("file_name")):
+            by_file[file_slug(d.get("file_name"))].append(d)
         title = dedup_title(d["name"])
         if title:
             by_title[title].append(d)
 
+    def details(doc: dict, indent: str) -> Holding:
+        held = holding(graph.sections(doc))
+        day = load_day(doc, ingest)
+        loaded = f"{day} (ingest log)" if day else "unknown (not in the ingest log)"
+        log(f"{indent}load date {loaded}; sections {held.sections}"
+            f"{f' ({_forms(held)} ids)' if held.sections else ''}; articles {held.articles}; "
+            f"CITES in {held.cites_in}, out {held.cites_out}")
+        return held
+
+    def related(entry: Entry) -> list[tuple[dict, list[str]]]:
+        """Documents of another name: the same title for the ingest's dedup, or loaded from the same file
+        (file_slug). Listed, never deleted here."""
+        tags: dict[str, tuple[dict, list[str]]] = {}
+        title = dedup_title(entry.name)
+        for d in by_title.get(title, []) if title else []:
+            if d["name"] != entry.name:
+                tags.setdefault(d["eid"], (d, []))[1].append("same title for the ingest's dedup")
+        for d in by_file.get(file_slug(entry.file), []) if entry.file else []:
+            if d["name"] != entry.name:
+                tags.setdefault(d["eid"], (d, []))[1].append("same file name")
+        return sorted(tags.values(), key=lambda t: (t[0]["name"], t[0]["eid"]))
+
+    def show_related(entry: Entry, rel: list[tuple[dict, list[str]]], indent: str) -> None:
+        if not rel:
+            return
+        log(f"{indent}Documents of another name, not matched -- never deleted here: {len(rel)}")
+        for d, why in rel:
+            log(f"{indent}   «{d['name']}» [{'; '.join(why)}] file «{d.get('file_name') or '?'}» "
+                f"hash {doc_hash(d)[:12] or '?'}")
+            details(d, indent + "      ")
+            log(f"{indent}      at ingest: {at_ingest(entry, d)}")
+
     plan: dict[str, tuple[dict, bool, str, Holding]] = {}
-    new: list[tuple[Entry, list[dict], list[dict]]] = []
+    new: list[tuple[Entry, list[tuple[dict, list[str]]]]] = []
     for i, entry in enumerate(entries, 1):
         matched = sorted(by_name.get(entry.name, []), key=lambda d: d["eid"])
-        title = dedup_title(entry.name)
-        others = [d for d in by_title.get(title, []) if d["name"] != entry.name] if title else []
-        same_file = [d for d in by_file.get(entry.file or "", []) if d["name"] != entry.name and d not in others]
+        rel = related(entry)
         if not matched:
-            new.append((entry, others, same_file))
+            new.append((entry, rel))
             continue
         log("")
         log(f"{i}. {entry.label} -> «{entry.name}» ({entry.how})")
         for k, doc in enumerate(matched, 1):
-            held = holding(graph.sections(doc))
-            day = load_day(doc, ingest)
-            ok, why = decide(day, held, args.all_editions)
-            plan.setdefault(doc["eid"], (doc, ok, why, held))
             same = "  -- this file" if entry.sha256 and doc_hash(doc) == entry.sha256 else ""
             log(f"   Document {k} of {len(matched)}: «{doc['name']}» [{doc.get('label')}] "
                 f"file «{doc.get('file_name') or '?'}» hash {doc_hash(doc)[:12] or '?'}{same}")
-            loaded = f"{day} (ingest log)" if day else "unknown (not in the ingest log)"
-            log(f"      load date {loaded}; sections {held.sections}"
-                f"{f' ({_forms(held)} ids)' if held.sections else ''}; articles {held.articles}; "
-                f"CITES in {held.cites_in}, out {held.cites_out}")
-            log(f"      -> {'delete' if ok else 'kept'}: {why}" + ("" if ok else f"; {at_ingest(entry, doc)}"))
-        second = len(matched) > 1 or bool(others)
-        why = [f"{len(matched)} Documents with this name"] if len(matched) > 1 else []
-        why += [f"«{d['name']}»" for d in others]
+            held = details(doc, "      ")
+            ruling = ruling_file(doc.get("file_name"))
+            ok, why = decide(load_day(doc, ingest), held, args.all_editions, ruling)
+            plan.setdefault(doc["eid"], (doc, ok, why, held))
+            log(f"      -> {'delete' if ok else 'kept'}: {why}"
+                + ("" if ok or ruling else f"; {at_ingest(entry, doc)}"))
+        editions = [d for d in matched if not ruling_file(d.get("file_name"))]
+        other_editions = [d for d, why in rel if "same title for the ingest's dedup" in why
+                          and not ruling_file(d.get("file_name"))]
+        second = len(editions) > 1 or bool(other_editions)
+        why = [f"{len(editions)} Documents with this name"] if len(editions) > 1 else []
+        why += [f"«{d['name']}»" for d in other_editions]
         log(f"   second edition in the graph: {'yes -- ' + '; '.join(why) if second else 'no'}")
-        for d in others:
-            log(f"      other edition «{d['name']}» file «{d.get('file_name') or '?'}», load date "
-                f"{load_day(d, ingest) or 'unknown'}: not deleted here; {at_ingest(entry, d)}")
-        for d in same_file:
-            log(f"   loaded from a file of this name under another name: «{d['name']}», load date "
-                f"{load_day(d, ingest) or 'unknown'}: not matched, not deleted; {at_ingest_other_title(entry, d)}")
+        show_related(entry, rel, "   ")
 
     log("")
     log(f"match nothing (new to the graph): {len(new)}")
-    for entry, others, same_file in new:
+    for entry, rel in new:
         log(f"   {entry.label} -> «{entry.name}» ({entry.how})")
-        for d in others:
-            log(f"      no Document has this name, but the ingest's dedup takes «{d['name']}» (load date "
-                f"{load_day(d, ingest) or 'unknown'}) for the same title: {at_ingest(entry, d)}")
-        for d in same_file:
-            log(f"      no Document has this name, but «{d['name']}» (load date {load_day(d, ingest) or 'unknown'}) "
-                f"was loaded from a file of this name: not matched, not deleted; {at_ingest_other_title(entry, d)}")
+        show_related(entry, rel, "      ")
 
     chosen = [p for p in plan.values() if p[1]]
     kept = [p for p in plan.values() if not p[1]]

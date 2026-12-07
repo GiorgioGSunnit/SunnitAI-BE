@@ -171,7 +171,10 @@ def test_the_dry_run_reports_and_writes_nothing(script, tmp_path, capsys):
     assert ("-> kept: loaded 2026-12-01, after 16 Oct (--all-editions deletes it); "
             "batch_ingest's dedup deletes it when it ingests this file") in out
     assert "second edition in the graph: yes -- 2 Documents with this name; «Legge Beta 2025»" in out
-    assert "other edition «Legge Beta 2025»" in out
+    assert ("   Documents of another name, not matched -- never deleted here: 1\n"
+            "      «Legge Beta 2025» [same title for the ingest's dedup] file «x.pdf» hash cccccccccccc\n"
+            "         load date unknown (not in the ingest log); sections 0; articles 0; CITES in 0, out 0\n"
+            "         at ingest: batch_ingest's dedup deletes it when it ingests this file") in out
     assert "Codice Alfa - 2026.pdf -> «Codice Alfa» (file name)" in out
     assert "-> kept: no load date and no pre-15-Oct section ids" in out
     assert "match nothing (new to the graph): 1\n   Nuova Legge 2026.pdf -> «Nuova Legge 2026» (file name)" in out
@@ -208,19 +211,48 @@ def test_a_document_of_this_very_pdf_is_named_so(script, tmp_path, capsys):
     assert "it is this same PDF: the ingest writes onto it" in out
 
 
-def test_a_document_loaded_from_a_file_of_this_name_under_another_title_is_listed_not_deleted(script, tmp_path,
-                                                                                               capsys):
+def test_a_document_loaded_from_the_same_file_under_another_title_is_listed_not_deleted(script, tmp_path, capsys):
     folder = _inputs(tmp_path)
     graph = _graph()
-    graph.docs.append(_doc("9" * 64, "LEGGE 1 gennaio 2026, n. 1 - Disposizioni", "Nuova Legge 2026.pdf"))
-    graph.docs.append(_doc("8" * 64, "Codice Alfa (testo estratto)", "Codice Alfa - 2026.pdf"))
+    graph.docs.append(_doc("9" * 64, "LEGGE 1 gennaio 2026, n. 1 - Disposizioni", "nuova_legge-2026.PDF"))
+    graph.docs.append(_doc("8" * 64, "Codice Alfa (testo estratto)", "codice alfa 2026.pdf"))
+    graph.secs["e-9999"] = [_section("9" * 64, "-1234567890123456789", "1", cites_in=2)]
     assert script.main([str(folder), "--write", "--all-editions"], graph=graph, where="db") == 0
     out = capsys.readouterr().out
-    assert ("   Nuova Legge 2026.pdf -> «Nuova Legge 2026» (file name)\n      no Document has this name, but "
-            "«LEGGE 1 gennaio 2026, n. 1 - Disposizioni» (load date unknown) was loaded from a file of this name: "
-            "not matched, not deleted; batch_ingest's dedup does not take it (another title)") in out
-    assert "   loaded from a file of this name under another name: «Codice Alfa (testo estratto)»" in out
+    assert ("   Nuova Legge 2026.pdf -> «Nuova Legge 2026» (file name)\n"
+            "      Documents of another name, not matched -- never deleted here: 1\n"
+            "         «LEGGE 1 gennaio 2026, n. 1 - Disposizioni» [same file name] file «nuova_legge-2026.PDF» "
+            "hash 999999999999\n"
+            "            load date unknown (not in the ingest log); sections 1 (1 python-hash ids); articles 1; "
+            "CITES in 2, out 0\n"
+            "            at ingest: batch_ingest's dedup does not take it (another title): "
+            "after the ingest both stay in the graph") in out
+    assert "      «Codice Alfa (testo estratto)» [same file name] file «codice alfa 2026.pdf»" in out
     assert "e-9999" not in graph.deleted and "e-8888" not in graph.deleted
+
+
+def test_file_names_are_compared_without_dashes_underscores_spaces_or_case(script):
+    slug = script.file_slug
+    assert slug("Codice Alfa - 2026.pdf") == slug("codice_alfa_2026.pdf") == slug("CodiceAlfa-2026.PDF")
+    assert slug("Codice Alfa 2025.pdf") != slug("Codice Alfa 2026.pdf")
+    assert slug(None) == ""
+
+
+def test_a_document_loaded_from_a_ruling_s_file_is_never_deleted(script, tmp_path, capsys):
+    folder = _inputs(tmp_path)
+    graph = _graph()
+    graph.docs.append(_doc("7" * 64, "Codice Alfa", "snciv@s30@a2024@n01234@tO.pdf"))      # misread, same name
+    graph.docs.append(_doc("6" * 64, "Codice Alfa 2019", "snpen_s10_a2019_n00042_tS.pdf"))  # misread, same title
+    assert script.main([str(folder), "--write", "--all-editions"], graph=graph, where="db") == 0
+    out = capsys.readouterr().out
+    assert "e-7777" not in graph.deleted and "e-6666" not in graph.deleted
+    assert "e-dddd" in graph.deleted
+    assert ("-> kept: its source file is a ruling's: never deleted here (nor by batch_ingest's dedup), "
+            "even with --all-editions") in out
+    assert ("«Codice Alfa 2019» [same title for the ingest's dedup] file «snpen_s10_a2019_n00042_tS.pdf»") in out
+    assert "at ingest: batch_ingest's dedup never deletes it: its source file is a ruling's" in out
+    alfa = out[out.index("Codice Alfa - 2026.pdf ->"):]
+    assert "second edition in the graph: no" in alfa.split("\n\n")[0]           # rulings are not editions
 
 
 def test_a_failed_delete_stops_loudly(script, tmp_path, capsys):

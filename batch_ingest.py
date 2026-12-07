@@ -29,6 +29,7 @@ import os
 import sys
 import time
 import argparse
+import re
 from pathlib import Path
 
 sys.path.insert(0, '/opt/sunnitai-be/src/be/src')
@@ -79,6 +80,26 @@ def sidecar_name(pdf_path: Path) -> str | None:
     if not name or is_tagged(name):
         return None
     return name
+
+
+# A ruling's file as Italgiure names it: snpen@s10@a2025@n03342@tS.pdf (civ/pen, section, year, number,
+# type S/O/D), «@» or «_» between the parts.
+RULING_FILE = re.compile(r"sn(civ|pen)[@_]s..[@_]a\d{4}[@_]n\d+[@_]t[SOD]")
+
+
+def is_ruling_file(file_name: str | None) -> bool:
+    """True when the file a Document was loaded from is a ruling's (RULING_FILE, anywhere in the name)."""
+    return bool(RULING_FILE.search(file_name or ""))
+
+
+def dedup_copies(found: list[dict], new_doc_id: str) -> list[dict]:
+    """The Documents the dedup deletes, of those find_document_by_name found: never the new one itself,
+    and never one loaded from a ruling's file, whatever its name -- rulings were stored under a
+    statute-like title (7 Dec 2026), and ingesting that statute deleted them."""
+    for d in found:
+        if d["id"] != new_doc_id and is_ruling_file(d.get("file_name")):
+            logger.info("  dedup: keeping '%s' — its source file %s is a ruling's", d.get("name"), d.get("file_name"))
+    return [d for d in found if d["id"] != new_doc_id and not is_ruling_file(d.get("file_name"))]
 
 
 def doc_name_from_pdf(pdf_path: Path) -> str:
@@ -184,7 +205,7 @@ def ingest_one(pdf_path: Path) -> bool:
             logger.info("  [2/3] built graph payload %.1fs — %d section(s)", time.perf_counter() - t, len(articoli))
 
             # 2b. Deduplication
-            dupes = [d for d in find_document_by_name(doc_name) if d["id"] != doc_node_id]
+            dupes = dedup_copies(find_document_by_name(doc_name), doc_node_id)
             if dupes:
                 logger.info("  dedup: removing %d existing copy/copies", len(dupes))
                 for d in dupes:
@@ -337,7 +358,7 @@ def ingest_one(pdf_path: Path) -> bool:
             logger.info("  [2/3] built graph payload %.1fs — %d section(s)", time.perf_counter() - t, len(articoli))
 
             # 2b. Deduplication
-            dupes = [d for d in find_document_by_name(doc_name) if d["id"] != doc_node_id]
+            dupes = dedup_copies(find_document_by_name(doc_name), doc_node_id)
             if dupes:
                 logger.info("  dedup: removing %d existing copy/copies", len(dupes))
                 for d in dupes:
@@ -414,7 +435,7 @@ def ingest_one(pdf_path: Path) -> bool:
             find_document_by_name, delete_document_by_id,
         )
         new_doc_id = f"LEGAL_DOC::{doc_hash}"
-        dupes = [d for d in find_document_by_name(doc_name) if d["id"] != new_doc_id]
+        dupes = dedup_copies(find_document_by_name(doc_name), new_doc_id)
         if dupes:
             logger.info("  dedup: removing %d existing copy/copies", len(dupes))
             for d in dupes:
