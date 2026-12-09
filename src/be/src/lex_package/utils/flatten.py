@@ -3,7 +3,7 @@ from lex_package.utils.utils import extract_integer, concat_nested
 from lex_package.utils.utils_comparison import _first_non_empty, _section_contenuto_for_leaf
 from lex_package.parsing_utils.parser_articolo import nojunkchars, noforbiddenchars
 from lex_package.parsing_utils.article_suffix import SUFFIX, canonical_suffix
-from lex_package.parsing_utils.parser_regolamento import SEQUENCE_PREFIX_RE
+from lex_package.parsing_utils.parser_regolamento import SEQUENCE_PREFIX_RE, tagged_name
 import hashlib
 import logging
 import re
@@ -388,7 +388,13 @@ def build_neo4j_graph_payload(
     # "zero" (name == "art.0.0"), both looked up by exact name; "sub" (name starts
     # with "art."); "other" (e.g. "art_2").
     kept_texts: dict[str, dict[str, set[str]]] = {}
-    skipped_empty = skipped_duplicate = 0
+    skipped_empty = skipped_duplicate = skipped_unnumbered = 0
+    # 9 Dec 2026: a primary document with no tag in its name (a law, the Constitution): a comma or sottocomma
+    # with no number of its own (an unnumbered paragraph, or «Art» read from «Art. 97.») is no section of its
+    # own. It took the article's bare name, and the article's whole text, which comes after its commas, became
+    # «N_k»: Costituzione 2026 had «36_3», «114_9», «139_35_3» and no plain «97». Its text is in the article's
+    # section. A tagged document ([SPECIAL] / [PENALE] / [CIVILE] / [CCNL]) as before.
+    untagged_primary = document_type == "primary" and not tagged_name(document_name)
 
     for r in records:
         tipo = (r.get("Tipo") or "").strip()
@@ -477,6 +483,9 @@ def build_neo4j_graph_payload(
         if tipo == "Articolo":
             section_name = art
             plain_text = str(r.get("Contenuto Articolo") or r.get("Contenuto", "")).strip()
+        elif untagged_primary and not _clean_id(str(r.get("Identificativo Comma", "")).strip()):
+            skipped_unnumbered += 1
+            continue
         elif tipo == "Comma":
             comma_id = _clean_id(str(r.get("Identificativo Comma", "")).strip())
             section_name = f"{art}.{comma_id}" if comma_id else art
@@ -613,6 +622,9 @@ def build_neo4j_graph_payload(
     if skipped_empty or skipped_duplicate:
         logger.info("flatten: skipped %d empty and %d duplicate section(s) of '%s'",
                     skipped_empty, skipped_duplicate, document_name)
+    if skipped_unnumbered:
+        logger.info("flatten: %d unnumbered comma(s) of '%s' kept in their article's section",
+                    skipped_unnumbered, document_name)
 
     for (tipo, art, comma), sec_id in section_by_key.items():
         if tipo == "Comma":

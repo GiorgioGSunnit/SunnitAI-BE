@@ -177,6 +177,22 @@ RUBRICA_MAX_LINES = 3            # a rubrica wrapped on more lines than this is 
 RUBRICA_MAX_CHARS = 400
 
 
+# 9 Dec 2026: a heading with nothing after the number (and estensione) but a full stop: «Art. 97», «Art. 97.».
+BARE_HEADING_PATTERN = re.compile(
+    r"^(?:ART\.|Articolo)\s*\d+(?:[-\s]*(?:" + _ESTENSIONI + r")\b)?\s*\.?\s*$", re.IGNORECASE)
+
+
+def runs_on(text: str, lines: Sequence[str], start: int) -> bool:
+    """*text* has no closing stop and the next non-empty line from *start* (same page) opens in lower case."""
+    text = (text or "").rstrip()
+    if not text or text[-1] in ".;:)]»\"":
+        return False
+    for line in lines[start:]:
+        if line.strip():
+            return line.strip()[0].islower()
+    return False
+
+
 def rubrica_lines(lines: Sequence[str], start: int, max_length: int = MAX_HEADING_LENGTH) -> list[str]:
     """Rule B: the lines from `start` that are the article's rubrica -- [] when the line there is no rubrica.
 
@@ -303,6 +319,7 @@ class ArticleBuilder:
     _raw_content: str = ""
     hash_value: str = ""
     sequence: int = 0
+    bare_heading: bool = False    # opened by «Art. N» alone (an untagged document; see reopen_article)
 
     def add_line(self, line: str) -> None:
         self._raw_content += f"{line}\n"
@@ -373,6 +390,7 @@ class ArticleCollector:
         identifier_line: str,
         title_line: str,
         article_code: str,
+        bare_heading: bool = False,
     ) -> None:
         self._finalize_current()
         self.sequence_contexts.setdefault(self.sequence, " ".join(self.recent_lines))
@@ -387,7 +405,33 @@ class ArticleCollector:
             title=title_line,
             article_code=article_code,
             sequence=self.sequence,
+            bare_heading=bare_heading,
         )
+
+    def repeats_bare_heading(self, sequence: "SequenceCheck") -> bool:
+        """The heading of the article open now, again, a few lines after the bare «Art. N» that opened it."""
+        current = self.current
+        return bool(
+            current is not None and current.bare_heading
+            and sequence.number == self.previous_number
+            and sequence.extension_value == self.previous_extension
+            and len([line for line in current._raw_content.splitlines() if line.strip()]) <= SEQUENCE_CONTEXT_LINES
+        )
+
+    def reopen_article(self, *, page: int, title_line: str) -> None:
+        """9 Dec 2026: the article opens at its real heading, not at the page's running header «Art. N» a few
+        lines above it (Costituzione 2026: every other page is headed by its first article, then the page number
+        and a «Sezione» heading, then «Art. 97. Le pubbliche …»). The lines between go back to the article
+        before, as a page number at the top of any other page does; with none before, they are front matter."""
+        current = self.current
+        moved, current._raw_content = current._raw_content, ""
+        if moved.strip() and self.articles and isinstance(self.articles[-1].get("contenuto"), str):
+            before = self.articles[-1]
+            before["contenuto"] += moved
+            before["hash"] = hashlib.sha256(nojunkchars(before["contenuto"]).encode("utf-8")).hexdigest()
+        current.page = page
+        current.title = title_line
+        current.bare_heading = False
 
     def _maybe_insert_placeholder(self, current_number: int, page: int) -> None:
         # Flag per compatibilità: se attivo reinserisce i placeholder (articoli vuoti)
@@ -613,7 +657,11 @@ class RegulationParser:
                     match.group("estensione"),
                 )
 
-                if sequence.is_valid:
+                # 9 Dec 2026, an untagged document: the same heading a few lines after a bare «Art. N» that
+                # opened the article (a page's running header) opens it again here (reopen_article)
+                reopen = (not sequence.is_valid and self._rubrica_rule
+                          and collector.repeats_bare_heading(sequence))
+                if sequence.is_valid or reopen:
                     inline_title_match = self._inline_title.search(header)
                     # rule B: with no title inline, the next line(s) only if they read as a rubrica
                     rubrica = (
@@ -628,24 +676,33 @@ class RegulationParser:
                         if inline_title_match
                         else " ".join(rubrica)
                     )
-                    codicearticolo = self._extract_article_code(
-                        lines, idx + 1
-                    )
-                    collector.start_article(
-                        sequence=sequence,
-                        page=page_num,
-                        identifier_line=(
-                            self._allegato_identifier(match, allegato)
-                            if allegato_mode
-                            else self._canonical_identifier(match)
-                        ),
-                        title_line=title_line,
-                        article_code=codicearticolo,
-                    )
+                    if reopen:
+                        collector.reopen_article(page=page_num, title_line=title_line)
+                    else:
+                        codicearticolo = self._extract_article_code(
+                            lines, idx + 1
+                        )
+                        collector.start_article(
+                            sequence=sequence,
+                            page=page_num,
+                            identifier_line=(
+                                self._allegato_identifier(match, allegato)
+                                if allegato_mode
+                                else self._canonical_identifier(match)
+                            ),
+                            title_line=title_line,
+                            article_code=codicearticolo,
+                            bare_heading=bool(self._rubrica_rule and BARE_HEADING_PATTERN.match(header.strip())),
+                        )
                     # Only skip the next line(s) when they ARE the title (rule B: never a comma's
                     # opening nor an over-long line). When the title was found inline, the next line
                     # is real content and must not be skipped.
                     title_pending = len(rubrica)
+                    # 9 Dec 2026, an untagged document: text on the heading line that runs on into the next
+                    # line («Art. 1. L'Italia è una Repubblica democratica, fondata sul» / «lavoro.») is the
+                    # article's first words: they stay in the content too (the title is kept as read).
+                    if self._rubrica_rule and inline_title_match and runs_on(title_line, lines, idx + 1):
+                        collector.add_content(title_line)
                 else:
                     collector.add_content(line)
             elif len(line) > self.max_heading_length:
