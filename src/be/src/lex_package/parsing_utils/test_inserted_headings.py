@@ -264,6 +264,17 @@ def test_a_run_of_vicies_articles_up_to_tricies_each_get_their_own():
                          "Art. 99"]
 
 
+def test_tricies_and_triciessemel_are_two_articles():
+    # 10 Dec 2026 (V2 79.19.40.14, item 6): the testi unici tributari 2024-2026 print «Art. 69-tricies» then
+    # «Art. 69-triciessemel» -- 30 and 31, never one article
+    got = _parse("Art. 69-novenvicies Rubrica 29", "1. testo 29", "Art. 69-tricies Rubrica 30", "1. testo 30",
+                 "Art. 69-triciessemel Rubrica 31", "1. testo 31", "Art. 70 Altro", "1. testo 70",
+                 name="D.Lgs. 9/2031 - Testo unico inventato")
+    assert list(got) == ["Art. 69-novenvicies", "Art. 69-tricies", "Art. 69-triciessemel", "Art. 70"]
+    assert "testo 31" in got["Art. 69-triciessemel"][1] and "testo 31" not in got["Art. 69-tricies"][1]
+    assert A.raw_headings([["Art. 69-tricies semel Rubrica"]]) == ["69-triciessemel"]
+
+
 def test_a_comma_number_alone_on_its_line_makes_n_bis_a_comma():
     # TU previdenza complementare art. 1: «1.» on a line of its own, later «1-bis. Ai fini …»
     lines = ["Art. 1. Ambito di applicazione", "1.", "Il presente decreto disciplina …", "1-bis. Ai fini del presente",

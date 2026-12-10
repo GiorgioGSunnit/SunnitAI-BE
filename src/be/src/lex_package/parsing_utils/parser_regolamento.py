@@ -306,7 +306,29 @@ def rubrica_lines(lines: Sequence[str], start: int, max_length: int = MAX_HEADIN
         after = lines[i].strip() if i < len(lines) else ""
         if not first.startswith("(") and not COMMA_MARKER_PATTERN.match(after):
             return []
+    if whole_text(take, lines, i):
+        return []
     return take
+
+
+# 10 Dec 2026 (V2 79.19.40.14, item 7): an article whose whole text is one sentence («Articolo 47» / «L'Unione ha
+# personalità giuridica.» / «Articolo 48», TUE): read as the rubrica, it left the article with no text and no section.
+# The line is the text when it reads as a sentence -- a capital or an elided article first, a full stop last, at least
+# SENTENCE_MIN_WORDS words, never in parentheses -- and the next line on the page is already the next article's heading.
+SENTENCE_MIN_WORDS = 4
+_SENTENCE_START = re.compile(r"^(?:[A-ZÀ-Ý]|[A-Za-z]{1,3}['’][A-ZÀ-Ýa-zà-ý])")
+
+
+def whole_text(take: Sequence[str], lines: Sequence[str], after: int) -> bool:
+    """The rubrica read (*take*) is the article's whole text: a sentence (above) with the next article's heading as the
+    next non-empty line from *after* on the same page."""
+    text = " ".join(x.strip() for x in take).strip()
+    if not text or text.startswith(("(", "[")) or not text.endswith(".") or len(text.split()) < SENTENCE_MIN_WORDS:
+        return False
+    if not _SENTENCE_START.match(text):
+        return False
+    nxt = next((x.strip() for x in lines[after:] if x.strip()), "")
+    return bool(nxt) and article_heading_match(nxt) is not None
 
 
 DEFAULT_MIN_REPEATS = 5

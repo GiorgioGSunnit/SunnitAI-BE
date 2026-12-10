@@ -36,6 +36,9 @@ _VARIANTS = {
     "septenvicies": ("vicies septies", "viciessepties"),
     "octovicies": ("duodetricies", "vicies octies"),
     "novenvicies": ("undetricies", "vicies novies"),
+    # 79.19.40.14 (item 6): 31, as the testi unici tributari of 2024-2026 print it (art. 69-triciessemel after
+    # 69-tricies): two words or one, and the «un-» form of 21 (unvicies)
+    "triciessemel": ("tricies semel", "untricies"),
 }
 _PLAIN = ("bis", "ter", "quater", "quinquies", "sexies", "septies", "octies", "decies", "undecies",
           "duodecies", "vicies", "quattuorvicies", "quinvicies", "sexvicies", "septenvicies", "octovicies",
@@ -51,7 +54,7 @@ for _canonical, _others in _VARIANTS.items():
 _ORDER = ("bis", "ter", "quater", "quinquies", "sexies", "septies", "octies", "nonies", "decies", "undecies",
           "duodecies", "terdecies", "quaterdecies", "quinquiesdecies", "sexiesdecies", "septiesdecies",
           "octiesdecies", "noviesdecies", "vicies", "unvicies", "duovicies", "tervicies", "quattuorvicies",
-          "quinvicies", "sexvicies", "septenvicies", "octovicies", "novenvicies", "tricies")
+          "quinvicies", "sexvicies", "septenvicies", "octovicies", "novenvicies", "tricies", "triciessemel")
 ORDINAL = {s: _ORDER.index(c) + 2 for s, c in CANONICAL.items()}
 
 # Longest first, so "ter" never wins over "terdecies" nor "quater" over "quaterdecies".
