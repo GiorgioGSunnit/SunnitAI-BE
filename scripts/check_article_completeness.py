@@ -13,6 +13,14 @@ new one; the census itself is always this checkout's.
 
   --name   the document name to parse under (default: the .name sidecar, else the file stem); a name with a tag
            ([PENALE] ...) parses as a tagged document
+  --work-dir DIR   where the pipeline's working files go (default: a new temporary directory, deleted at the end)
+  --keep-work      keep that directory (its path is printed)
+
+Nothing is written inside the checkout (10 Dec 2026): the pipeline writes working files next to its own code
+(out_parser/document_profile.json from the profiler, the parsers' debug logs) and into the current directory
+(«./out_parser/indice.json»). On be2 that is /opt/sunnitai-be, root-owned and shared with the running ingest. So the
+script imports lex_package from a copy made in the working directory and runs from there: every such file lands in
+the copy, and the copy is deleted. The PDFs, --src, --json and the census are read or written where given.
 """
 from __future__ import annotations
 
@@ -24,7 +32,10 @@ import importlib.util
 import io
 import json
 import logging
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -93,27 +104,61 @@ def line_of(r: dict) -> str:
             + f"{r['headings']} headings, {r['sections']} sections, {len(missing)} with no section{shown}")
 
 
+_COPY_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "out_*", "test", "tests")
+
+
+def work_copy(src: Path, work: Path) -> Path:
+    """`src`'s lex_package copied into work/src (code and the files it reads, no caches or outputs); that root."""
+    package = src / "lex_package"
+    if not package.is_dir():
+        raise SystemExit(f"--src {src}: no lex_package there")
+    root = work / "src"
+    shutil.copytree(package, root / "lex_package", ignore=_COPY_IGNORE)
+    return root
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("paths", nargs="+")
     ap.add_argument("--src", default=str(ROOT / "src" / "be" / "src"))
     ap.add_argument("--json")
     ap.add_argument("--name")
+    ap.add_argument("--work-dir", help="where the working files go (default: a new temporary directory)")
+    ap.add_argument("--keep-work", action="store_true", help="keep the working directory")
     args = ap.parse_args(argv)
-    sys.path.insert(0, args.src)
+    paths = [str(Path(p).expanduser().resolve()) for p in args.paths]       # before the chdir
+    out_json = Path(args.json).expanduser().resolve() if args.json else None
+    if args.work_dir:
+        work = Path(args.work_dir).expanduser().resolve()
+        work.mkdir(parents=True, exist_ok=False)
+    else:
+        work = Path(tempfile.mkdtemp(prefix="check_articles_"))
+    try:
+        return _run(args, paths, out_json, work)
+    finally:
+        if args.keep_work:
+            print(f"(working files kept in {work})", file=sys.stderr)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def _run(args, paths, out_json, work: Path) -> int:
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(work_copy(Path(args.src).expanduser().resolve(), work)))
+    os.chdir(work)
     logging.basicConfig(level=logging.ERROR)
     import check_normattiva_parse as C
     C.install_stubs()
     census = _census_module()
     rows = []
-    for pdf in pdfs_of(args.paths):
+    for pdf in pdfs_of(paths):
         try:
             rows.append(check(pdf, census, args.name))
         except Exception as exc:            # noqa: BLE001 -- reported, never skipped
             rows.append({"pdf": pdf.name, "error": f"{type(exc).__name__}: {exc}"[:300]})
         print(line_of(rows[-1]), flush=True)
-    if args.json:
-        Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
+    if out_json:
+        out_json.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
     return 1 if any(r.get("missing") or r.get("error") for r in rows) else 0
 
 
