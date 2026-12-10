@@ -66,6 +66,8 @@ class DocumentProfile:
     # True when formal "Articolo N" numbering is found anywhere in the first 15 pages
     # (body-level detection, wider than head_text which only covers the first 3 pages)
     has_articolo_in_body: bool = False
+    # 10 Dec 2026: distinct article numbers opening a line («Art. 1 Definizioni», «Articolo 2») in the first 15 pages
+    article_headings_in_body: int = 0
     # Banca-specific: requires the parser's own page-boundary detection
     banca_start_page: int | None = None
     # The hint the user passed in (if any)
@@ -186,6 +188,21 @@ def _match_hint(hint: str) -> str | None:
     return None
 
 
+# 10 Dec 2026: the Testo unico bancario (D.Lgs. 385/1993, Wolters Kluwer print) scored banca 6 -- the filename's
+# «banca» +3, «disposizioni», «parte prima», «capo» -- and went to parser_banca: 281 of its 344 articles had no
+# section. A law loaded under its own name (untagged) whose first pages open lines with article headings, and where
+# parser_banca's own start-page detector finds nothing, is a law, not a Banca d'Italia circular. Tagged documents and
+# the circulars (start page found) are routed as before.
+_LINE_ARTICLE_HEADING = re.compile(r"(?m)^\s*(?:Art\.|Articolo)\s*(\d+)\b")
+LAW_MIN_ARTICLE_HEADINGS = 5
+
+
+def _law_not_circular(profile: DocumentProfile) -> bool:
+    from .parser_regolamento import is_untagged
+    return (is_untagged() and profile.banca_start_page is None and not profile.template_hint
+            and profile.article_headings_in_body >= LAW_MIN_ARTICLE_HEADINGS)
+
+
 def _select_parser(profile: DocumentProfile) -> str:
     # ── A: User hint ──────────────────────────────────────────────────────
     if profile.template_hint:
@@ -242,6 +259,10 @@ def _select_parser(profile: DocumentProfile) -> str:
                         f"→ overriding banca → regolamento"
                     )
                     best_type = "regolamento"
+        if best_type == "banca" and _law_not_circular(profile):
+            print(f"[INFO] banca by score, but an untagged document with {profile.article_headings_in_body} «Art. N» "
+                  "headings and no Banca d'Italia start page → regolamento")
+            best_type = "regolamento"
         return best_type
 
     # ── C: Fallback heuristics ────────────────────────────────────────────
@@ -324,6 +345,7 @@ def _build_profile(doc, pdf_name: str, template_hint: str | None) -> DocumentPro
     profile.has_articolo_pattern = bool(re.search(r"\bArticolo\s+\d+\b", head_text))
     profile.has_article_pattern = bool(re.search(r"\bArticle\s+\d+\b", head_text))
     profile.has_articolo_in_body = bool(re.search(r"\bArticolo\s+\d+\b", broader_text, re.IGNORECASE))
+    profile.article_headings_in_body = len(set(_LINE_ARTICLE_HEADING.findall(broader_text)))
     indice_text = "\n".join(doc[i].get_text() for i in range(min(2, doc.page_count)))
     profile.has_indice_keyword = bool(re.search(r"\bindice\b", indice_text, re.IGNORECASE))
     profile.has_indice_entries = bool(_INDICE_ENTRY_RE.search(indice_text))

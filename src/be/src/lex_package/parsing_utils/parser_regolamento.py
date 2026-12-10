@@ -98,6 +98,11 @@ def tagged_name(name: str | None) -> bool:
     return bool(TAG_PATTERN.match(str(name or "").lstrip("\ufeff")))
 
 
+def is_untagged() -> bool:
+    """True only while an untagged document is being parsed (untagged_document decided so)."""
+    return bool(_UNTAGGED.get())
+
+
 @contextlib.contextmanager
 def untagged_document(name: str | None):
     """While parsing the document *name*: an untagged one reads its inline rubrica with
