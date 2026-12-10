@@ -4,19 +4,19 @@ All of these commands are Flav's to run. be2 is `sunnit@185.199.24.31`; the code
 
 ## 1. Put be2 at the fixed commit and restart the ingest daemon
 
-The branch is `ingest-rubrica-rule-b`, at `8cb5da7`. be2 runs `ed489d3` (1 Dec) plus its own `lex_package/analisi_parallel.py`. That file differs from the repo by design: never ship it, never "fix" it.
+The branch is `ingest-rubrica-rule-b`, at `1591a5f`. be2 runs `ed489d3` (1 Dec) plus its own `lex_package/analisi_parallel.py`. That file differs from the repo by design: never ship it, never "fix" it.
 
-Ship every non-test file the branch changed under `src/`, plus `batch_ingest.py` and the scripts, against `ed489d3` (never against main). The list and the sha256 manifest are in `docs/be2_8cb5da7.sha256`, committed on the branch right after `8cb5da7`.
+Ship every non-test file the branch changed under `src/`, plus `batch_ingest.py` and the scripts, against `ed489d3` (never against main). The list and the sha256 manifest are in `docs/be2_1591a5f.sha256`, committed on the branch right after `1591a5f`.
 
 **On the Mac**, pack and send the files:
 
 ```bash
 cd ~/Desktop/SunnitAI-BE
-git fetch origin && git diff --name-only ed489d3 8cb5da7 -- src batch_ingest.py watcher.py scripts | grep -v '/test_' | grep -v '^scripts/fixtures/' | grep -v 'analisi_parallel.py$' > /tmp/be2_files.txt
-diff <(cat /tmp/be2_files.txt) <(cut -c67- <(git show origin/ingest-rubrica-rule-b:docs/be2_8cb5da7.sha256)) && echo "list matches the manifest"
-mkdir -p /tmp/be2_pack/docs && git archive --format=tar 8cb5da7 $(cat /tmp/be2_files.txt) | tar -x -C /tmp/be2_pack
-git show origin/ingest-rubrica-rule-b:docs/be2_8cb5da7.sha256 > /tmp/be2_pack/docs/be2_8cb5da7.sha256
-tar -czf /tmp/be2_8cb5da7.tgz -C /tmp/be2_pack . && scp /tmp/be2_8cb5da7.tgz sunnit@185.199.24.31:~/
+git fetch origin && git diff --name-only ed489d3 1591a5f -- src batch_ingest.py watcher.py scripts | grep -v '/test_' | grep -v '^scripts/fixtures/' | grep -v 'analisi_parallel.py$' > /tmp/be2_files.txt
+diff <(cat /tmp/be2_files.txt) <(cut -c67- <(git show origin/ingest-rubrica-rule-b:docs/be2_1591a5f.sha256)) && echo "list matches the manifest"
+mkdir -p /tmp/be2_pack/docs && git archive --format=tar 1591a5f $(cat /tmp/be2_files.txt) | tar -x -C /tmp/be2_pack
+git show origin/ingest-rubrica-rule-b:docs/be2_1591a5f.sha256 > /tmp/be2_pack/docs/be2_1591a5f.sha256
+tar -czf /tmp/be2_1591a5f.tgz -C /tmp/be2_pack . && scp /tmp/be2_1591a5f.tgz sunnit@185.199.24.31:~/
 ```
 
 **On be2.** Install only when the queue is empty:
@@ -31,11 +31,11 @@ tar -czf /tmp/be2_8cb5da7.tgz -C /tmp/be2_pack . && scp /tmp/be2_8cb5da7.tgz sun
 for u in sunnitai-ingest sunnitai-ingest-2 sunnitai-ingest-3; do systemctl show -p ActiveState,Environment $u | tr ' ' '\n' | grep -E 'ActiveState|BATCH_UPLOAD_DIR'; done
 ls /opt/sunnitai-be/books_upload /opt/sunnitai-be/document_upload /opt/sunnitai-be/document_upload_3 2>/dev/null | grep -c '\.pdf$'   # must be 0
 sudo systemctl stop sunnitai-ingest sunnitai-ingest-2 sunnitai-ingest-3
-mkdir -p ~/be2_new && tar -xzf ~/be2_8cb5da7.tgz -C ~/be2_new
-cd /opt/sunnitai-be && sudo tar -czf ~/be2_before_8cb5da7.tgz $(cd ~/be2_new && find . -type f ! -name '*.sha256' | sed 's|^\./||' | while read f; do [ -e "$f" ] && echo "$f"; done)
-sudo cp -r ~/be2_new/. /opt/sunnitai-be/ && sudo rm -f /opt/sunnitai-be/docs/be2_8cb5da7.sha256
-cd /opt/sunnitai-be && sha256sum -c --quiet ~/be2_new/docs/be2_8cb5da7.sha256 && echo "files OK"
-sudo /opt/sunnitai-be/venv/bin/python3 -m py_compile batch_ingest.py $(cut -c67- ~/be2_new/docs/be2_8cb5da7.sha256 | grep '\.py$') && echo compiles
+mkdir -p ~/be2_new && tar -xzf ~/be2_1591a5f.tgz -C ~/be2_new
+cd /opt/sunnitai-be && sudo tar -czf ~/be2_before_1591a5f.tgz $(cd ~/be2_new && find . -type f ! -name '*.sha256' | sed 's|^\./||' | while read f; do [ -e "$f" ] && echo "$f"; done)
+sudo cp -r ~/be2_new/. /opt/sunnitai-be/ && sudo rm -f /opt/sunnitai-be/docs/be2_1591a5f.sha256
+cd /opt/sunnitai-be && sha256sum -c --quiet ~/be2_new/docs/be2_1591a5f.sha256 && echo "files OK"
+sudo /opt/sunnitai-be/venv/bin/python3 -m py_compile batch_ingest.py $(cut -c67- ~/be2_new/docs/be2_1591a5f.sha256 | grep '\.py$') && echo compiles
 sudo systemctl start sunnitai-ingest sunnitai-ingest-2 sunnitai-ingest-3
 sleep 3; for u in sunnitai-ingest sunnitai-ingest-2 sunnitai-ingest-3; do echo "$u $(systemctl is-active $u)"; journalctl -u $u -n 1 --no-pager; done
 ```
@@ -46,7 +46,7 @@ Check the result:
 - its last journal line is «Batch ingest daemon starting — watching …»;
 - `sha256sum -c --quiet` printed nothing but «files OK».
 
-To go back: `sudo systemctl stop …`, then `cd /opt/sunnitai-be && sudo tar -xzf ~/be2_before_8cb5da7.tgz`, then `sudo systemctl start …`. Files the commit added are left in place; they are inert without the new code.
+To go back: `sudo systemctl stop …`, then `cd /opt/sunnitai-be && sudo tar -xzf ~/be2_before_1591a5f.tgz`, then `sudo systemctl start …`. Files the commit added are left in place; they are inert without the new code.
 
 ## 2. Load one new document with a given name
 
