@@ -22,13 +22,20 @@ _VARIANTS = {
     "terdecies": ("ter decies",),
     "quaterdecies": ("quattuordecies", "quater decies"),
     "quinquiesdecies": ("quindecies", "quinquies decies"),
-    "sexiesdecies": ("sexdecies", "sexies decies"),
+    "sexiesdecies": ("sexdecies", "sexies decies", "sedecies"),
     "septiesdecies": ("septendecies", "septies decies"),
-    "octiesdecies": ("octodecies", "octies decies"),
-    "noviesdecies": ("novendecies", "noniesdecies", "novies decies", "nonies decies"),
-    "unvicies": ("vicies semel",),
-    "duovicies": ("vicies bis",),
-    "tervicies": ("vicies ter",),
+    "octiesdecies": ("octodecies", "octies decies", "duodevicies"),     # 18 = 20 - 2 (D.Lgs. 152/2006 art. 29-)
+    "noviesdecies": ("novendecies", "noniesdecies", "novies decies", "nonies decies", "undevicies"),
+    "unvicies": ("vicies semel", "viciessemel"),     # one word: D.Lgs. 152/2006 artt. 29- and 237-viciessemel
+    "duovicies": ("vicies bis", "viciesbis"),
+    "tervicies": ("vicies ter", "viciester"),
+    # 10 Dec 2026 (A3): Codice comunicazioni elettroniche 2026 art. 98-vicies quater … 98-tricies
+    "quattuorvicies": ("vicies quater", "viciesquater"),
+    "quinvicies": ("vicies quinquies", "viciesquinquies"),
+    "sexvicies": ("vicies sexies", "viciessexies"),
+    "septenvicies": ("vicies septies", "viciessepties"),
+    "octovicies": ("duodetricies", "vicies octies"),
+    "novenvicies": ("undetricies", "vicies novies"),
 }
 _PLAIN = ("bis", "ter", "quater", "quinquies", "sexies", "septies", "octies", "decies", "undecies",
           "duodecies", "vicies", "quattuorvicies", "quinvicies", "sexvicies", "septenvicies", "octovicies",

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 from lex_package.utils.pdf_extract import extract_page_text, is_normattiva_print
 from lex_package.parsing_utils.article_suffix import ORDINAL, SUFFIX, canonical_suffix
+from lex_package.parsing_utils.article_census import quoted_article
 
 # Ho riscritto il parser incapsulando gli stati in oggetti dedicati per eliminare
 # i side effect sparsi e rendere più prevedibile l'aggiunta dei placeholder.
@@ -182,6 +183,60 @@ BARE_HEADING_PATTERN = re.compile(
     r"^(?:ART\.|Articolo)\s*\d+(?:[-\s]*(?:" + _ESTENSIONI + r")\b)?\s*\.?\s*$", re.IGNORECASE)
 
 
+# 9 Dec 2026 (A2): three headings an untagged law prints without a plain «Art. N» line, read as one --
+#   «Art.» alone, the number on the next line («Art.» / «518-duodecies.», Codice Penale 2026): joined (join_split_headings);
+#   the code's sigla before a lower-case «art.» («c.p.c. art. 127-ter. Deposito …», Codice di procedura civile 2026);
+#   an inserted article with no «Art.» at all («391-bis. Agevolazione …», c.p. 2026; «234-bis.», «410-bis.» c.p.p.):
+#   only when its number continues the article open now and that article has no comma of that number («3-bis.» after a
+#   comma «3.» is a comma) -- bare_inserted_heading.
+_SPLIT_ART = re.compile(r"^\s*(?:Art\.|ART\.|Articolo)\s*$")
+_SPLIT_NUMBER = re.compile(r"^\s*\d+(?:[-\s]*(?:" + _ESTENSIONI + r")\b)?\s*\.", re.IGNORECASE)
+_SIGLA_ART = re.compile(r"^\s*c\.\s?p\.(?:\s?[cp]\.)?\s+art\.\s*"
+                        r"(?=\d+(?:[-\s]*(?i:" + _ESTENSIONI + r")\b)?\s*\.\s+[A-ZÀ-Ý«\"(])")
+_BARE_INSERTED = re.compile(r"^\s*(?P<num>\d+)\s*-\s*(?P<ext>(?i:" + _ESTENSIONI + r"))\s*\.\s+(?=[A-ZÀ-Ý«\"(])")
+
+
+def join_split_headings(lines: Sequence[str]) -> list[str]:
+    """A page's lines with «Art.» alone and the number heading on the next non-empty line joined into one line, and
+    the sigla's «c.p.c. art. N.» read as «Art. N.»."""
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if _SPLIT_ART.match(line):
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j < len(lines) and _SPLIT_NUMBER.match(lines[j]):
+                out.append(f"Art. {lines[j].strip()}")
+                i = j + 1
+                continue
+        sigla = _SIGLA_ART.match(line)
+        out.append(f"Art. {line[sigla.end():]}" if sigla else line)
+        i += 1
+    return out
+
+
+# A line ending so continues a reference on the next line («… del citato art.» / «1-ter. Successivamente …»)
+REFERENCE_END = re.compile(r"(?:\bartt?\.|\barticol[oi]|\bn\.|\bnn\.|\bcomm[ai]|\bdel|\bdell'|\bdi|\be|,)\s*$",
+                           re.IGNORECASE)
+
+
+def bare_inserted_heading(line: str, current_number: int, current_content: str) -> str | None:
+    """«Art. 391-bis. …» for the bare «391-bis. …» when 391 is the article open now, its text has no comma «391.»
+    and its last line does not end in a reference («art.», «comma», «del» ...): else None (a comma such as «3-bis.»,
+    a reference broken across two lines)."""
+    m = _BARE_INSERTED.match(line or "")
+    if not m or int(m.group("num")) != current_number:
+        return None
+    last = next((x for x in reversed((current_content or "").splitlines()) if x.strip()), "")
+    if REFERENCE_END.search(last):
+        return None
+    if re.search(rf"(?m)^\s*{m.group('num')}\s*[.)](?:\s|$)", current_content or ""):
+        return None
+    return f"Art. {line.strip()}"
+
+
 def runs_on(text: str, lines: Sequence[str], start: int) -> bool:
     """*text* has no closing stop and the next non-empty line from *start* (same page) opens in lower case."""
     text = (text or "").rstrip()
@@ -193,11 +248,29 @@ def runs_on(text: str, lines: Sequence[str], start: int) -> bool:
     return False
 
 
+# 10 Dec 2026 (A3): the note a repealed article is printed with («((ARTICOLO ABROGATO DAL D.LGS. 18 DICEMBRE 1997,
+# n.473))», «(Abrogato)», «[Soppresso]») is its text, never its rubrica: read as the rubrica it left the article with no
+# text, and no section (D.P.R. 131/1986 art. 70, L. 184/1983 art. 75, D.Lgs. 152/2006 artt. 37-47)
+# 10 Dec 2026: a testo unico marks each article «(L)» (from a law) or «(R)» (from a regulation) on the line after the
+# heading (D.P.R. 445/2000, 115/2002, 327/2001): it was read as the rubrica, the real rubrica went into the text
+TU_MARKER = re.compile(r"^\((?:L|R|L-R|R-L)\)\s*$")
+# «(1) Articolo abrogato dall'art. 44 della L 16 dicembre 1999, n. 479.»: the footnote's marker first (c.p.p. 564-567)
+REPEAL_NOTE = re.compile(r"^[(\[\s]*(?:\d+\s*[)\]]\s*)?(?:articolo\s+|comma\s+)?(?:abrogat[oaie]|soppress[oaie])\b",
+                         re.IGNORECASE)
+# 10 Dec 2026: Normattiva's own note in capitals, «((IL D.LGS. 16 GENNAIO 2008, N.4 HA CONFERMATO L'ABROGAZIONE DEL
+# PRESENTE ARTICOLO))» (D.Lgs. 152/2006 art. 49): no lower-case letter, and it speaks of the repeal
+REPEAL_NOTE_CAPS = re.compile(r"^\(\((?=[^a-z]*$)[^a-z]*\b(?:ABROGA|SOPPRESS)")
+
+
+def repeal_note(line: str) -> bool:
+    return bool(REPEAL_NOTE.match(line) or REPEAL_NOTE_CAPS.match(line))
+
+
 def rubrica_lines(lines: Sequence[str], start: int, max_length: int = MAX_HEADING_LENGTH) -> list[str]:
     """Rule B: the lines from `start` that are the article's rubrica -- [] when the line there is no rubrica.
 
-    Never a comma's opening (COMMA_MARKER_PATTERN) nor an empty line. The rubrica goes on to the next
-    line (up to RUBRICA_MAX_LINES) while a parenthesis it opened is still open, or when it has no closing stop and the
+    Never a comma's opening (COMMA_MARKER_PATTERN), a repealed article's note (REPEAL_NOTE) nor an empty line. The
+    rubrica goes on to the next line (up to RUBRICA_MAX_LINES) while a parenthesis it opened is still open, or when it has no closing stop and the
     next line opens in lower case -- never into a comma's opening. Within max_length it is a rubrica. A first line
     longer than max_length is one only in Normattiva's parentheses («(…», «((…») or when a comma's opening follows
     it: on the 23 Normattiva PDFs of 1 Dec, rubriche and body lines alike ran 102-130 characters (the print's width);
@@ -205,7 +278,9 @@ def rubrica_lines(lines: Sequence[str], start: int, max_length: int = MAX_HEADIN
     if start >= len(lines):
         return []
     first = lines[start].strip()
-    if not first or COMMA_MARKER_PATTERN.match(first):
+    if TU_MARKER.match(first):              # 10 Dec 2026: a testo unico's «(L)» / «(R)», then the rubrica
+        return [first] + rubrica_lines(lines, start + 1, max_length) if start + 1 < len(lines) else [first]
+    if not first or COMMA_MARKER_PATTERN.match(first) or repeal_note(first):
         return []
     take = [first]
     i = start + 1
@@ -360,6 +435,8 @@ class ArticleCollector:
     sequence_contexts: dict[int, str] = field(default_factory=dict)
     recent_lines: list[str] = field(default_factory=list)
     pending_line: str | None = None
+    opened: list[int] = field(default_factory=list)     # 9 Dec 2026 (A2): the base numbers opened in this numbering
+    named_sequences: dict[int, str] = field(default_factory=dict)   # 10 Dec 2026: {sequence: prefix} set by the parser
 
     def note_line(self, line: str) -> None:
         """The last few non-empty lines, for SEQUENCE_BOUNDARY_PATTERN."""
@@ -375,12 +452,36 @@ class ArticleCollector:
         self.sequence += 1
         self.previous_number = 0
         self.previous_extension = ESTENSIONE_MAP[None]
+        self.opened = []
 
     def enter_allegato(self, allegato: int) -> None:
         """Ogni allegato ha la propria numerazione: si riparte da capo."""
         self.allegato = allegato
         self.previous_number = 0
         self.previous_extension = ESTENSIONE_MAP[None]
+        self.opened = []
+
+    def approving_decree_ends(self, sequence: "SequenceCheck") -> bool:
+        """10 Dec 2026 (A3): a plain «Art. 1» while the only article opened is a whole «Art. 1» -- a testo unico's
+        approving decree (its one article, «È approvato l'unito testo unico ...»), then the code's own article 1
+        (D.P.R. 131/1986, D.Lgs. 346/1990). Not a page's running header: the article open holds more than a few lines."""
+        current = self.current
+        return bool(
+            current is not None and self.opened == [1] and sequence.number == 1
+            and self.previous_extension == ESTENSIONE_MAP[None] and sequence.extension_value == ESTENSIONE_MAP[None]
+            and len([line for line in current._raw_content.splitlines() if line.strip()]) > SEQUENCE_CONTEXT_LINES
+        )
+
+    def fills_gap(self, sequence: "SequenceCheck") -> bool:
+        """9 Dec 2026 (A2): a plain heading going back into the gap between the last two articles opened, its number
+        never opened -- a print out of order (Codice Penale 2026 p. 82: the repealed 545, 546, then 555, then 547-554),
+        never a repeat of an article already opened."""
+        return bool(
+            sequence.extension_value == ESTENSIONE_MAP[None]
+            and len(self.opened) >= 2
+            and self.opened[-2] < sequence.number < self.opened[-1]
+            and sequence.number not in self.opened
+        )
 
     def start_article(
         self,
@@ -395,6 +496,7 @@ class ArticleCollector:
         self._finalize_current()
         self.sequence_contexts.setdefault(self.sequence, " ".join(self.recent_lines))
         self._maybe_insert_placeholder(sequence.number, page)
+        self.opened.append(sequence.number)
         self.previous_number = sequence.number
         self.previous_extension = sequence.extension_value
         self.current = ArticleBuilder(
@@ -487,7 +589,8 @@ class ArticleCollector:
             if seq == main:
                 continue
             context = self.sequence_contexts.get(seq, "")
-            prefix = next((p for pattern, p in SEQUENCE_PREFIXES if pattern.search(context)), "seq")
+            prefix = self.named_sequences.get(seq) or next(
+                (p for pattern, p in SEQUENCE_PREFIXES if pattern.search(context)), "seq")
             if prefix == "all" or prefix in prefixes.values() or prefix == "seq":
                 prefix = f"{prefix}{seq + 1}"
             prefixes[seq] = prefix
@@ -556,6 +659,13 @@ class RegulationParser:
         # 1 Dec 2026: rule B (rubrica_lines) for the same documents; a tagged one reads the next line as main
         self._rubrica_rule = bool(normattiva_print or _UNTAGGED.get())
         repeated_lookup = set(repeated_lines or [])
+        if self._rubrica_rule:
+            # 10 Dec 2026 (A3): an article heading is never a running header in an untagged document. A Normattiva
+            # export without its «Normattiva - Export» footer (the prints of 9 Dec 2026: «Vigente al : 9-12-2026») is
+            # not recognised (is_normattiva_print), so its «Art. 4» blocks opening or closing a page read «art.»
+            # without their number, repeated on three pages, and were dropped: the article went into the one before
+            # (L. 47/1948: 8 of 25). A page's real running head «Art. N» reopens the article (reopen_article).
+            repeated_lookup = {line for line in repeated_lookup if not article_heading_match(line.strip())}
         collector = ArticleCollector(
             document_name=document_name,
             document_code=document_code,
@@ -564,9 +674,12 @@ class RegulationParser:
 
         allegato_mode = self._has_allegato_articles(pages)
         for page_num, lines in enumerate(pages, start=1):
+            kept = [line for line in lines if line not in repeated_lookup]
+            if self._rubrica_rule:          # 9 Dec 2026 (A2): an untagged document's split and sigla headings
+                kept = join_split_headings(kept)
             self._process_page_lines(
                 collector,
-                [line for line in lines if line not in repeated_lookup],
+                kept,
                 page_num,
                 allegato_mode=allegato_mode,
             )
@@ -636,6 +749,15 @@ class RegulationParser:
                     # Dentro gli allegati solo "Allegato N - Art. X" apre un articolo.
                     header = None
             match = article_heading_match(header)
+            if (match is None and self._rubrica_rule and not allegato_mode and collector.current is not None
+                    and header):        # 9 Dec 2026 (A2): an inserted article printed with no «Art.»
+                inserted = bare_inserted_heading(header, collector.previous_number,
+                                                 collector.current._raw_content)
+                if inserted:
+                    header = inserted
+                    match = article_heading_match(header)
+            if match and self._rubrica_rule and not allegato_mode and quoted_article(lines, idx):
+                match = None            # 10 Dec 2026 (A3): «Art. N (Rubrica). - 1.», quoted by an amending law
             if match and allegato != collector.allegato:
                 collector.enter_allegato(allegato)
             if collector.current and not match:
@@ -649,6 +771,9 @@ class RegulationParser:
                                       _extension_cardinality(match.group("estensione")))
                 if collector.restarts_sequence(probe):
                     collector.enter_sequence()
+                elif self._rubrica_rule and collector.approving_decree_ends(probe):
+                    collector.named_sequences[collector.sequence] = "decreto"      # 10 Dec 2026 (A3)
+                    collector.enter_sequence()
             if match:
                 sequence = validate_article_sequence(
                     collector.previous_number,
@@ -656,12 +781,21 @@ class RegulationParser:
                     match.group("identificativo"),
                     match.group("estensione"),
                 )
+                # 10 Dec 2026 (A3), an untagged document: «Art. 01» (a testo unico's approving decree, D.P.R. 131/1986)
+                # is no article 1 -- number 0, only where a numbering starts, so the code's own «Art. 1» follows it
+                # (before, «Art. 1» was taken for «Art. 01» again and glued to it, or reopened it)
+                ident = match.group("identificativo")
+                if self._rubrica_rule and len(ident) > 1 and ident.startswith("0") and not allegato_mode:
+                    sequence = SequenceCheck(not collector.opened, 0, _extension_cardinality(match.group("estensione")))
 
                 # 9 Dec 2026, an untagged document: the same heading a few lines after a bare «Art. N» that
                 # opened the article (a page's running header) opens it again here (reopen_article)
                 reopen = (not sequence.is_valid and self._rubrica_rule
                           and collector.repeats_bare_heading(sequence))
-                if sequence.is_valid or reopen:
+                # 9 Dec 2026 (A2), an untagged document: a heading printed out of order into a gap opens its article
+                gap = (not sequence.is_valid and not reopen and self._rubrica_rule and not allegato_mode
+                       and collector.fills_gap(sequence))
+                if sequence.is_valid or reopen or gap:
                     inline_title_match = self._inline_title.search(header)
                     # rule B: with no title inline, the next line(s) only if they read as a rubrica
                     rubrica = (
@@ -674,8 +808,10 @@ class RegulationParser:
                     title_line = (
                         inline_title_match.group(1).strip()
                         if inline_title_match
-                        else " ".join(rubrica)
+                        else " ".join(x for x in rubrica if not TU_MARKER.match(x))     # never «(L)» / «(R)»
                     )
+                    if self._rubrica_rule and not title_line.strip(" .;:,-\u2013\u2014"):
+                        title_line = ""         # 10 Dec 2026: «Art. 1.» has no rubrica, never the title «.»
                     if reopen:
                         collector.reopen_article(page=page_num, title_line=title_line)
                     else:
