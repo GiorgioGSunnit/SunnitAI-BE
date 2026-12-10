@@ -275,6 +275,19 @@ def test_tricies_and_triciessemel_are_two_articles():
     assert A.raw_headings([["Art. 69-tricies semel Rubrica"]]) == ["69-triciessemel"]
 
 
+def test_the_testi_unici_tributari_run_of_one_word_suffixes_each_get_their_own():
+    # D.Lgs. 173/2024 and 141/2026 print «Articolo 69-viciessepties - …» … «69-triciester»: 27 to 33, one word each
+    exts = ("viciessepties", "viciesocties", "viciesnovies", "tricies", "triciessemel", "triciesbis", "triciester")
+    lines = []
+    for ext in exts:
+        lines += [f"Articolo 69-{ext} - Rubrica {ext}", f"1. testo {ext}"]
+    got = _parse("Articolo 69-viciessexies - Rubrica", "1. testo", *lines, "Articolo 70 - Altro", "1. testo 70",
+                 name="D.Lgs. 9/2031 - Testo unico inventato")
+    assert list(got) == ["Art. 69-sexvicies", "Art. 69-septenvicies", "Art. 69-octovicies", "Art. 69-novenvicies",
+                         "Art. 69-tricies", "Art. 69-triciessemel", "Art. 69-triciesbis", "Art. 69-triciester",
+                         "Art. 70"]
+
+
 def test_a_comma_number_alone_on_its_line_makes_n_bis_a_comma():
     # TU previdenza complementare art. 1: «1.» on a line of its own, later «1-bis. Ai fini …»
     lines = ["Art. 1. Ambito di applicazione", "1.", "Il presente decreto disciplina …", "1-bis. Ai fini del presente",
